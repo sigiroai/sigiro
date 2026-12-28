@@ -57,16 +57,67 @@ fn large_json(value: Option<&AnyValue>) -> Result<Option<String>, serde_json::Er
     let Some(value) = value.filter(|value| has_json(value)) else {
         return Ok(None);
     };
-    let may_be_large = match &value.value {
-        Some(Value::StringValue(s)) => s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES,
-        Some(Value::ArrayValue(_) | Value::KvlistValue(_) | Value::BytesValue(_)) => true,
-        _ => false,
+    let json = match &value.value {
+        Some(Value::StringValue(s)) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => {
+            json_text(s)
+        }
+        Some(Value::ArrayValue(_) | Value::KvlistValue(_) | Value::BytesValue(_)) => {
+            serde_json::to_string(&Json(value))?
+        }
+        _ => return Ok(None),
     };
-    if !may_be_large {
-        return Ok(None);
-    }
-    let json = serde_json::to_string(&Json(value))?;
     Ok((json.len() >= LARGE_VALUE_BYTES).then_some(json))
+}
+
+/// `text` as a JSON string, the same as `serde_json` writes it. Prompts are long and mostly plain,
+/// so this copies whole plain runs into a buffer sized for them.
+fn json_text(text: &str) -> String {
+    let mut json = String::with_capacity(text.len() + text.len() / 8 + 2);
+    json.push('"');
+    let mut rest = text;
+    loop {
+        let (plain, tail) = rest.split_at(plain_prefix(rest.as_bytes()));
+        json.push_str(plain);
+        let Some(&escaped) = tail.as_bytes().first() else {
+            break;
+        };
+        match escaped {
+            b'"' => json.push_str("\\\""),
+            b'\\' => json.push_str("\\\\"),
+            b'\n' => json.push_str("\\n"),
+            b'\r' => json.push_str("\\r"),
+            b'\t' => json.push_str("\\t"),
+            0x08 => json.push_str("\\b"),
+            0x0c => json.push_str("\\f"),
+            control => {
+                json.push_str("\\u00");
+                json.push_str(&const_hex::encode([control]));
+            }
+        }
+        rest = &tail[1..];
+    }
+    json.push('"');
+    json
+}
+
+/// How many bytes come before the first one JSON must escape: a control character, `"` or `\`.
+/// Tests eight bytes at a time; a byte's top bit ends up set in `found` when it must be escaped.
+fn plain_prefix(text: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const TOPS: u64 = ONES << 7;
+    let below = |word: u64, limit: u8| word.wrapping_sub(ONES * u64::from(limit)) & !word;
+    let (words, tail) = text.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let quote = below(word ^ (ONES * u64::from(b'"')), 1);
+        let backslash = below(word ^ (ONES * u64::from(b'\\')), 1);
+        let found = (below(word, 0x20) | quote | backslash) & TOPS;
+        if found != 0 {
+            return i * 8 + found.trailing_zeros() as usize / 8;
+        }
+    }
+    let plain = |b: &u8| *b >= 0x20 && *b != b'"' && *b != b'\\';
+    text.len() - tail.len() + tail.iter().take_while(|b| plain(b)).count()
 }
 
 /// Rows for `sigiro_span_values`, one per large value occurrence. The writer
@@ -183,6 +234,22 @@ mod tests {
         expected.insert("input.value".into(), big.clone().into());
         expected.insert("copy".into(), big.into());
         assert_eq!(merged.unwrap(), serde_json::to_string(&expected).unwrap());
+    }
+
+    /// Every byte value a string can hold, at every offset within a word and after every other
+    /// kind of byte.
+    #[test]
+    fn json_text_matches_serde_json() {
+        let chars = (0u8..0x80).map(char::from).chain(['é', '日', '😀']);
+        for c in chars {
+            for before in ["", "\"", "\\", "\u{1f}", " ", "é", "\u{7f}"] {
+                for offset in 0..17 {
+                    let text = format!("{}{before}{c}plain{c}", "x".repeat(offset));
+                    assert_eq!(json_text(&text), serde_json::to_string(&text).unwrap());
+                }
+            }
+        }
+        assert_eq!(json_text(""), r#""""#);
     }
 
     /// A value moves out by the length of its JSON, not of its text.
