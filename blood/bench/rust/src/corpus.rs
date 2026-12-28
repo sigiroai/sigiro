@@ -326,6 +326,100 @@ pub fn odd(r: &mut Rng, count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Wrap records in one resource and scope, as logs and metrics share that shape with spans.
+fn export(r: &mut Rng, records: Vec<Msg>) -> Vec<u8> {
+    let scope = Msg::default().str(1, "app.logger").str(2, "1.0");
+    let scoped = records
+        .into_iter()
+        .fold(Msg::default().msg(1, scope), |m, record| m.msg(2, record));
+    let resource = resource(r);
+    Msg::default().msg(1, resource).msg(2, scoped).wrap(1).0
+}
+
+fn record_attributes(r: &mut Rng, odd: bool, mut m: Msg, number: u32) -> Msg {
+    if odd {
+        for _ in 0..r.below(6) {
+            m = m.msg(number, odd_kv(r, 3));
+        }
+        return m;
+    }
+    let path = format!("/cart/{}", r.below(1 << 30));
+    m.msg(number, kv("http.request.method", s("GET")))
+        .msg(number, kv("url.path", s(&path)))
+        .msg(number, kv("http.response.status_code", i(200)))
+        .msg(number, kv("app.region", s("eu-central-1")))
+}
+
+pub fn logs(r: &mut Rng, requests: usize, records: usize, odd: bool) -> Vec<Vec<u8>> {
+    (0..requests)
+        .map(|_| {
+            let records = (0..records)
+                .map(|_| {
+                    let body = match odd {
+                        true => odd_value(r, 2),
+                        false => s("request finished in 12 ms with \"200 OK\""),
+                    };
+                    let m = Msg::default()
+                        .fix64(1, NOW + r.below(1 << 31))
+                        .int(2, 9)
+                        .str(3, "INFO")
+                        .msg(5, body)
+                        .bytes(9, &id(r, 16))
+                        .bytes(10, &id(r, 8))
+                        .fix64(11, NOW);
+                    record_attributes(r, odd, m, 6)
+                })
+                .collect();
+            export(r, records)
+        })
+        .collect()
+}
+
+pub fn metrics(r: &mut Rng, requests: usize, points: usize, odd: bool) -> Vec<Vec<u8>> {
+    (0..requests)
+        .map(|_| {
+            let metrics = (0..points / 8)
+                .map(|n| {
+                    let data = (0..8).fold(Msg::default(), |m, _| {
+                        let p = Msg::default()
+                            .fix64(2, NOW)
+                            .fix64(3, NOW + r.below(1 << 31));
+                        let value = (r.below(1 << 20) as f64 / 7.0).to_bits();
+                        let exemplar = Msg::default()
+                            .fix64(2, NOW)
+                            .fix64(3, value)
+                            .bytes(4, &id(r, 8))
+                            .bytes(5, &id(r, 16));
+                        let p = if n % 3 == 2 {
+                            let counts: Vec<u8> =
+                                (0..4u64).flat_map(|c| (c * 3).to_le_bytes()).collect();
+                            let bounds: Vec<u8> = [0.5f64, 1.0, 2.5]
+                                .iter()
+                                .flat_map(|b| b.to_le_bytes())
+                                .collect();
+                            let p = p.fix64(4, 18).fix64(5, value).bytes(6, &counts);
+                            record_attributes(r, odd, p.bytes(7, &bounds).msg(8, exemplar), 9)
+                        } else {
+                            record_attributes(r, odd, p.fix64(4, value).msg(5, exemplar), 7)
+                        };
+                        m.msg(1, p)
+                    });
+                    let metric = Msg::default()
+                        .str(1, "http.server.request.duration")
+                        .str(2, "Duration of HTTP server requests")
+                        .str(3, "s");
+                    match n % 3 {
+                        0 => metric.msg(5, data),
+                        1 => metric.msg(7, data.int(2, 2).int(3, 1)),
+                        _ => metric.msg(9, data.int(2, 2)),
+                    }
+                })
+                .collect();
+            export(r, metrics)
+        })
+        .collect()
+}
+
 fn odd_scope(r: &mut Rng) -> Msg {
     let mut out = Msg::default();
     if r.below(4) > 0 {

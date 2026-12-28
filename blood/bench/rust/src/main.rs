@@ -1,4 +1,4 @@
-//! `gen DIR`, `time today|fast FILE PASSES`, `dump today|fast FILE`. See ../README.md.
+//! `gen DIR`, `time WHICH FILE PASSES`, `dump WHICH FILE`, where WHICH is `today`, `fast`, `logs` or `metrics`. See ../README.md.
 
 mod corpus;
 mod fast;
@@ -8,9 +8,9 @@ use std::io::Write;
 use std::time::Instant;
 
 use arrow::array::{Array, AsArray};
-use arrow::datatypes::{DataType, Int32Type, Int64Type, TimestampMicrosecondType};
+use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow::record_batch::RecordBatch;
-use sigiro_segments::{InputFormat, transform_traces_split};
+use sigiro_segments::{InputFormat, transform_logs, transform_metrics, transform_traces_split};
 
 #[cfg(not(feature = "musl-malloc"))]
 #[global_allocator]
@@ -23,7 +23,7 @@ fn main() {
         ["time", which, file, passes] => time(which, file, passes.parse().expect("PASSES")),
         ["dump", which, file] => dump(which, file),
         _ => {
-            eprintln!("usage: gen DIR | time today|fast FILE PASSES | dump today|fast FILE");
+            eprintln!("usage: gen DIR | time WHICH FILE PASSES | dump WHICH FILE");
             std::process::exit(2);
         }
     }
@@ -35,6 +35,10 @@ fn generate(dir: &str) {
         ("web", corpus::web(&mut r)),
         ("genai", corpus::genai(&mut r)),
         ("odd", corpus::odd(&mut r, 200_000)),
+        ("logs", corpus::logs(&mut r, 64, 512, false)),
+        ("metrics", corpus::metrics(&mut r, 64, 512, false)),
+        ("odd-logs", corpus::logs(&mut r, 4000, 8, true)),
+        ("odd-metrics", corpus::metrics(&mut r, 4000, 24, true)),
     ];
     for (name, requests) in sets {
         let mut out = Vec::new();
@@ -57,25 +61,34 @@ fn split(file: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-type Output = Option<(RecordBatch, RecordBatch, usize)>;
+/// The batches of an accepted request, and how many of its records were changed or skipped.
+type Output = Option<(Vec<RecordBatch>, u64)>;
 
 fn transformer(which: &str) -> impl FnMut(&[u8]) -> Output {
     let empty = transform_traces_split(&[], InputFormat::Protobuf).expect("an empty request");
     let schemas = (empty.spans.schema(), empty.values.schema());
     let mut scratch = fast::Scratch::default();
-    let fast = match which {
-        "fast" => true,
-        "today" => false,
-        _ => panic!("today or fast"),
-    };
-    move |request| {
-        if fast {
+    let which = which.to_owned();
+    move |request| match which.as_str() {
+        "fast" => {
             let t = fast::transform(request, &mut scratch, &schemas).ok()?;
-            Some((t.spans, t.values, t.clamped_spans))
-        } else {
-            let t = transform_traces_split(request, InputFormat::Protobuf).ok()?;
-            Some((t.spans, t.values, t.clamped_spans))
+            Some((vec![t.spans, t.values], t.clamped_spans as u64))
         }
+        "today" => {
+            let t = transform_traces_split(request, InputFormat::Protobuf).ok()?;
+            Some((vec![t.spans, t.values], t.clamped_spans as u64))
+        }
+        "logs" => {
+            let (batch, rejected) = transform_logs(request, InputFormat::Protobuf).ok()?;
+            Some((vec![batch], rejected))
+        }
+        "metrics" => {
+            let m = transform_metrics(request, InputFormat::Protobuf).ok()?;
+            let skipped = m.skipped.total() as u64;
+            let batches = [m.gauge, m.sum, m.histogram, m.exp_histogram];
+            Some((batches.into_iter().flatten().collect(), skipped))
+        }
+        _ => panic!("today, fast, logs or metrics"),
     }
 }
 
@@ -101,10 +114,11 @@ fn dump(which: &str, file: &str) {
     for request in split(&data) {
         match transform(request) {
             None => out.write_all(b"refused\n").expect("write"),
-            Some((spans, values, clamped)) => {
-                writeln!(out, "ok {clamped}").expect("write");
-                dump_batch(&mut out, &spans);
-                dump_batch(&mut out, &values);
+            Some((batches, changed)) => {
+                writeln!(out, "ok {changed}").expect("write");
+                for batch in &batches {
+                    dump_batch(&mut out, batch);
+                }
             }
         }
     }
@@ -129,6 +143,10 @@ fn dump_batch(out: &mut impl Write, batch: &RecordBatch) {
                 DataType::Int64 => {
                     writeln!(out, "{}", column.as_primitive::<Int64Type>().value(row))
                 }
+                DataType::Float64 => {
+                    writeln!(out, "{}", column.as_primitive::<Float64Type>().value(row))
+                }
+                DataType::Boolean => writeln!(out, "{}", column.as_boolean().value(row)),
                 DataType::Timestamp(..) => {
                     let column = column.as_primitive::<TimestampMicrosecondType>();
                     writeln!(out, "{}", column.value(row))

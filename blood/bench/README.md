@@ -37,3 +37,18 @@ Differences from today's Rust:
 - Six floats differ in their last digit. Today's code sends event and link attributes through JSON text twice, and `serde_json` does not parse every float exactly unless its `float_roundtrip` feature is on. The redesigns keep the exact value.
 - A repeated singular field that protobuf says to merge (an attribute's `value`, or an array or map inside it) is refused. No known exporter sends one.
 - Only protobuf is handled, not OTLP/JSON.
+
+## What reached sigiro
+
+The Rust decoder in `crates/segments` took the parts of the design that pay for themselves in three commits: encode shared attributes once and without a JSON tree, hex-encode IDs without allocating, and escape large text eight bytes at a time. It still decodes with prost. Medians of 55 passes on the same core, before and after (`ingest-bench time today|logs|metrics`):
+
+| Request | Before | After |
+|---|--:|--:|
+| HTTP and database spans | 185.7 ms | 69.2 ms |
+| Spans with large prompts | 57.0 ms | 42.9 ms |
+| Logs | 102.6 ms | 28.8 ms |
+| Metrics | 117.9 ms | 49.4 ms |
+
+Decoding in place, as `fast.rs` does, would take ordinary spans from 69 to about 42 ms. That saves under 1 µs per span for some 600 lines of hand-written protobuf parsing, so it stays an experiment.
+
+The table at the top measures the decoder as it was at `cd7ae2b93`.
