@@ -12,12 +12,14 @@ use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 
 mod attributes;
+mod logs;
 mod otel_proto;
 pub mod otlp;
 pub mod profile_export;
 mod profiles;
 pub use profiles::transform_otlp_profiles;
 pub mod query_policy;
+mod request;
 pub mod span_values;
 mod spans;
 mod wire;

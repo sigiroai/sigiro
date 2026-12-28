@@ -1,22 +1,13 @@
-//! A span that borrows from the request it came in.
-//!
-//! prost copies every string of a request into its own allocation, and ordinary spans are mostly
-//! short strings: that was half the cost of ingesting them. [`decode_request`] reads spans and
-//! their attributes in place, and leaves the rare or small parts (resources, scopes, events,
-//! links, nested values) to prost. A span prost decoded becomes the same [`SpanRef`], so both
-//! ways share everything after this.
+//! A span that borrows from the request it came in, or from the one prost decoded.
 
 use std::borrow::Cow;
 
-use prost::Message;
-
 use crate::attributes::{ValueRef, storable};
-use crate::otel_proto::tonic::common::v1::{AnyValue, InstrumentationScope};
-use crate::otel_proto::tonic::resource::v1::Resource;
 use crate::otel_proto::tonic::trace::v1::{
     Span,
     span::{Event, Link},
 };
+use crate::request::{by_prost, decode_attribute};
 use crate::wire::{Field, Fields, Refused, text};
 
 #[derive(Default)]
@@ -64,65 +55,6 @@ impl<'a> From<&'a Span> for SpanRef<'a> {
             flags: span.flags,
         }
     }
-}
-
-/// The spans of one scope, still encoded.
-pub(crate) struct ScopeSpans<'a> {
-    pub(crate) scope: Option<InstrumentationScope>,
-    pub(crate) spans: Vec<&'a [u8]>,
-}
-
-pub(crate) struct ResourceSpans<'a> {
-    pub(crate) resource: Option<Resource>,
-    pub(crate) scope_spans: Vec<ScopeSpans<'a>>,
-}
-
-/// Split an `ExportTraceServiceRequest` into its spans, for [`decode_span`].
-pub(crate) fn decode_request(request: &[u8]) -> Result<Vec<ResourceSpans<'_>>, Refused> {
-    let mut out = Vec::new();
-    for field in Fields(request) {
-        match field? {
-            (1, Field::Bytes(message)) => {
-                let (resource, scope_spans) = decode_group(message)?;
-                let scope_spans = scope_spans
-                    .into_iter()
-                    .map(|message| {
-                        let (scope, spans) = decode_group(message)?;
-                        Ok(ScopeSpans { scope, spans })
-                    })
-                    .collect::<Result<_, Refused>>()?;
-                out.push(ResourceSpans {
-                    resource,
-                    scope_spans,
-                });
-            }
-            (1, _) => return Err(Refused),
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-/// `ResourceSpans` and `ScopeSpans` have one shape: who sent the items, the items, a schema URL.
-fn decode_group<M: Message + Default>(message: &[u8]) -> Result<(Option<M>, Vec<&[u8]>), Refused> {
-    let mut sender = None;
-    let mut items = Vec::new();
-    for field in Fields(message) {
-        match field? {
-            (1, Field::Bytes(message)) if sender.is_none() => sender = Some(by_prost(message)?),
-            (2, Field::Bytes(item)) => items.push(item),
-            (3, Field::Bytes(schema_url)) => {
-                text(schema_url)?;
-            }
-            (1..=3, _) => return Err(Refused),
-            _ => {}
-        }
-    }
-    Ok((sender, items))
-}
-
-fn by_prost<M: Message + Default>(message: &[u8]) -> Result<M, Refused> {
-    M::decode(message).map_err(|_| Refused)
 }
 
 /// A number of a narrower type is the low bits of its varint, as in prost.
@@ -174,39 +106,4 @@ fn decode_status(message: &[u8]) -> Result<(i32, &str), Refused> {
         }
     }
     Ok((code, description))
-}
-
-fn decode_attribute(message: &[u8]) -> Result<(&str, Option<ValueRef<'_>>), Refused> {
-    let (mut key, mut value) = ("", None);
-    for field in Fields(message) {
-        match field? {
-            (1, Field::Bytes(name)) => key = text(name)?,
-            (2, Field::Bytes(message)) if value.is_none() => value = Some(decode_value(message)?),
-            (3, Field::Varint(_)) => {}
-            (1..=3, _) => return Err(Refused),
-            _ => {}
-        }
-    }
-    Ok((key, value.flatten()))
-}
-
-fn decode_value(message: &[u8]) -> Result<Option<ValueRef<'_>>, Refused> {
-    let mut value = None;
-    for field in Fields(message) {
-        value = match field? {
-            (1, Field::Bytes(string)) => Some(ValueRef::Str(text(string)?)),
-            (2, Field::Varint(bool)) => Some(ValueRef::Bool(bool != 0)),
-            (3, Field::Varint(int)) => Some(ValueRef::Int(int as i64)),
-            (4, Field::Fixed64(bits)) => ValueRef::double(f64::from_bits(bits)),
-            (5 | 6, Field::Bytes(_)) => {
-                let nested = ValueRef::nested(by_prost::<AnyValue>(message)?);
-                return nested.ok_or(Refused).map(Some);
-            }
-            (7, Field::Bytes(bytes)) => Some(ValueRef::Bytes(bytes)),
-            (8, Field::Varint(index)) => Some(ValueRef::Int(i64::from(index as i32))),
-            (1..=8, _) => return Err(Refused),
-            _ => value,
-        };
-    }
-    Ok(value)
 }

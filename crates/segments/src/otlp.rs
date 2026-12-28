@@ -9,12 +9,14 @@ use arrow::record_batch::RecordBatch;
 use serde_json::Value as JsonValue;
 
 use crate::attributes::Attributes;
+use crate::logs::{LogRef, decode_log};
 use crate::otel_proto::tonic::{
     common::v1::{InstrumentationScope, KeyValue},
     resource::v1::Resource,
 };
+use crate::request::decode_request;
 use crate::span_values::SpanValueBuilders;
-use crate::spans::{SpanRef, decode_request, decode_span};
+use crate::spans::{SpanRef, decode_span};
 use crate::wire::Refused;
 use crate::{timestamp_builder, timestamp_field};
 
@@ -355,10 +357,16 @@ pub fn transform_logs(
     bytes: &[u8],
     format: InputFormat,
 ) -> Result<(RecordBatch, u64), DecodeError> {
-    match format {
-        InputFormat::Protobuf => decode_logs_protobuf(bytes),
-        InputFormat::Json => decode_logs_json(bytes),
-    }
+    use prost::Message;
+
+    let (builders, rejected) = match format {
+        InputFormat::Protobuf => match append_logs_in_place(bytes) {
+            Ok(appended) => appended,
+            Err(Refused) => append_logs(Message::decode(bytes)?),
+        },
+        InputFormat::Json => append_logs(serde_json::from_slice(bytes)?),
+    };
+    Ok((builders.finish()?, rejected))
 }
 
 pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatches, DecodeError> {
@@ -388,10 +396,10 @@ fn decode_traces(
 /// Append every span without decoding the request into its own structs first. When this refuses a
 /// request, [`append_request`] decides whether to accept it and says what is wrong if not.
 fn append_in_place(mut builders: TraceBuilders, request: &[u8]) -> Result<TraceBuilders, Refused> {
-    for resource_spans in decode_request(request)? {
-        for scope_spans in resource_spans.scope_spans {
-            let origin = Origin::new(resource_spans.resource.as_ref(), scope_spans.scope.as_ref());
-            for span in scope_spans.spans {
+    for resource in decode_request(request)? {
+        for scope in resource.scopes {
+            let origin = Origin::new(resource.resource.as_ref(), scope.scope.as_ref());
+            for span in scope.records {
                 builders
                     .append_span(decode_span(span)?, &origin)
                     .map_err(|_| Refused)?;
@@ -444,24 +452,24 @@ fn append_request(
     Ok(builders)
 }
 
-fn decode_logs_protobuf(bytes: &[u8]) -> Result<(RecordBatch, u64), DecodeError> {
-    use crate::otel_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-    use prost::Message;
-
-    let request = ExportLogsServiceRequest::decode(bytes)?;
-    decode_logs_request(request)
+/// The logs counterpart of [`append_in_place`], with the number of records that were skipped.
+fn append_logs_in_place(request: &[u8]) -> Result<(LogBuilders, u64), Refused> {
+    let mut builders = LogBuilders::new();
+    let mut rejected = 0;
+    for resource in decode_request(request)? {
+        for scope in resource.scopes {
+            let origin = Origin::new(resource.resource.as_ref(), scope.scope.as_ref());
+            for log in scope.records {
+                rejected += builders.append_or_skip(decode_log(log)?, &origin);
+            }
+        }
+    }
+    Ok((builders, rejected))
 }
 
-fn decode_logs_json(bytes: &[u8]) -> Result<(RecordBatch, u64), DecodeError> {
-    use crate::otel_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-
-    let request: ExportLogsServiceRequest = serde_json::from_slice(bytes)?;
-    decode_logs_request(request)
-}
-
-fn decode_logs_request(
+fn append_logs(
     request: crate::otel_proto::tonic::collector::logs::v1::ExportLogsServiceRequest,
-) -> Result<(RecordBatch, u64), DecodeError> {
+) -> (LogBuilders, u64) {
     let mut builders = LogBuilders::new();
     let mut rejected: u64 = 0;
 
@@ -470,18 +478,11 @@ fn decode_logs_request(
         for scope_logs in resource_logs.scope_logs {
             let origin = Origin::new(resource, scope_logs.scope.as_ref());
             for log in scope_logs.log_records {
-                if let Err(e) = builders.append_log(&log, &origin) {
-                    rejected += 1;
-                    tracing::debug!("skipping unusable log record: {e}");
-                }
+                rejected += builders.append_or_skip(LogRef::from(&log), &origin);
             }
         }
     }
-
-    let batch = builders
-        .finish()
-        .map_err(|e| DecodeError::Parse(e.to_string()))?;
-    Ok((batch, rejected))
+    (builders, rejected)
 }
 
 fn decode_metrics_protobuf(bytes: &[u8]) -> Result<MetricBatches, DecodeError> {
@@ -949,11 +950,18 @@ impl LogBuilders {
         }
     }
 
-    fn append_log(
-        &mut self,
-        log: &crate::otel_proto::tonic::logs::v1::LogRecord,
-        origin: &Origin,
-    ) -> Result<(), DecodeError> {
+    /// Append a log record, or skip an unusable one. Returns how many were skipped.
+    fn append_or_skip(&mut self, log: LogRef<'_>, origin: &Origin) -> u64 {
+        match self.append_log(log, origin) {
+            Ok(()) => 0,
+            Err(e) => {
+                tracing::debug!("skipping unusable log record: {e}");
+                1
+            }
+        }
+    }
+
+    fn append_log(&mut self, log: LogRef<'_>, origin: &Origin) -> Result<(), DecodeError> {
         let time = i64::try_from(log.time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
                 "timestamp overflow: time_unix_nano {} exceeds i64::MAX",
@@ -972,8 +980,8 @@ impl LogBuilders {
             time
         };
 
-        let trace_id = optional_hex_id::<16>("trace_id", &log.trace_id)?;
-        let span_id = optional_hex_id::<8>("span_id", &log.span_id)?;
+        let trace_id = optional_hex_id::<16>("trace_id", log.trace_id)?;
+        let span_id = optional_hex_id::<8>("span_id", log.span_id)?;
 
         self.timestamp.append_value(nanos_to_micros(timestamp));
         self.observed_timestamp
@@ -983,7 +991,7 @@ impl LogBuilders {
         self.span_id
             .append_option(span_id.as_ref().map(|id| id.as_str()));
 
-        self.event_name.append_value(&log.event_name);
+        self.event_name.append_value(log.event_name);
         self.service_name.append_value(&origin.service_name);
         self.service_namespace
             .append_option(origin.service_namespace.as_deref());
@@ -991,17 +999,8 @@ impl LogBuilders {
             .append_option(origin.service_instance_id.as_deref());
 
         self.severity_number.append_value(log.severity_number);
-        if log.severity_text.is_empty() {
-            self.severity_text.append_value("");
-        } else {
-            self.severity_text.append_value(&log.severity_text);
-        }
-
-        let body_str = match &log.body {
-            Some(body) => body_to_string(body),
-            None => String::new(),
-        };
-        self.body.append_value(&body_str);
+        self.severity_text.append_value(log.severity_text);
+        self.body.append_value(&log.body);
 
         self.resource_attributes
             .append_value(&origin.resource_attributes);
@@ -1010,7 +1009,7 @@ impl LogBuilders {
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
         self.log_attributes
-            .append_value(attrs_to_json(&log.attributes));
+            .append_value(Attributes::new(log.attributes).to_json());
 
         Ok(())
     }
@@ -1042,21 +1041,6 @@ impl LogBuilders {
 impl Default for LogBuilders {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn body_to_string(body: &crate::otel_proto::tonic::common::v1::AnyValue) -> String {
-    use crate::otel_proto::tonic::common::v1::any_value::Value;
-    match &body.value {
-        Some(Value::StringValue(s)) => s.clone(),
-        Some(other) => {
-            let av = crate::otel_proto::tonic::common::v1::AnyValue {
-                value: Some(other.clone()),
-            };
-            serde_json::to_string(&any_value_to_json(&av).unwrap_or(JsonValue::Null))
-                .unwrap_or_default()
-        }
-        None => String::new(),
     }
 }
 
@@ -1791,6 +1775,83 @@ mod tests {
         .encode_to_vec()
     }
 
+    /// Every log field, twice over: a string body and a structured one.
+    fn full_log_request() -> Vec<u8> {
+        use crate::otel_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use crate::otel_proto::tonic::common::v1::KeyValueList;
+        use crate::otel_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+        use prost::Message;
+
+        let kv = |key: &str, value| KeyValue {
+            key: key.into(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        };
+        let map = Value::KvlistValue(KeyValueList {
+            values: vec![kv("y", Value::BoolValue(true)), kv("x", Value::IntValue(1))],
+        });
+        let log = |body| LogRecord {
+            time_unix_nano: 7_000,
+            observed_time_unix_nano: 9_000,
+            severity_number: 9,
+            severity_text: "INFO".into(),
+            body: Some(AnyValue { value: Some(body) }),
+            attributes: vec![kv("b", map.clone()), kv("a", Value::DoubleValue(0.5))],
+            dropped_attributes_count: 1,
+            flags: 1,
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            event_name: "event".into(),
+        };
+        let log_records = vec![log(Value::StringValue("é \"q\"".into())), log(map.clone())];
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec()
+    }
+
+    fn logs_in_place(bytes: &[u8]) -> Option<(RecordBatch, u64)> {
+        let (builders, rejected) = append_logs_in_place(bytes).ok()?;
+        Some((builders.finish().unwrap(), rejected))
+    }
+
+    fn logs_by_prost(bytes: &[u8]) -> Option<(RecordBatch, u64)> {
+        let (builders, rejected) = append_logs(prost::Message::decode(bytes).ok()?);
+        Some((builders.finish().unwrap(), rejected))
+    }
+
+    /// The request cut at every byte, and with every bit flipped.
+    fn damaged(request: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+        let cut = (0..request.len()).map(|len| request[..len].to_vec());
+        let flipped = (0..request.len() * 8).map(|bit| {
+            let mut request = request.to_vec();
+            request[bit / 8] ^= 1 << (bit % 8);
+            request
+        });
+        cut.chain(flipped)
+    }
+
+    #[test]
+    fn a_damaged_log_request_is_never_decoded_differently_in_place() {
+        let request = full_log_request();
+        assert_eq!(logs_in_place(&request).unwrap().0.num_rows(), 2);
+        assert_eq!(logs_in_place(&request), logs_by_prost(&request));
+        let mut accepted = 0;
+        for damaged in damaged(&request) {
+            if let Some(logs) = logs_in_place(&damaged) {
+                accepted += 1;
+                assert_eq!(Some(logs), logs_by_prost(&damaged), "{damaged:?}");
+            }
+        }
+        assert!(accepted > request.len(), "{accepted}");
+    }
+
     #[test]
     fn exemplars_are_json_with_sorted_keys() {
         use crate::otel_proto::tonic::metrics::v1::{Exemplar, exemplar};
@@ -1838,19 +1899,12 @@ mod tests {
         assert_eq!(in_place(&request), by_prost(&request));
     }
 
-    /// Cut the request at every byte, and flip every bit of it: whatever decoding in place
-    /// accepts, prost accepts too, with the same result.
+    /// Whatever decoding in place accepts, prost accepts too, with the same result.
     #[test]
     fn a_damaged_request_is_never_decoded_differently_in_place() {
         let request = full_request();
-        let cut = (0..request.len()).map(|len| request[..len].to_vec());
-        let flipped = (0..request.len() * 8).map(|bit| {
-            let mut request = request.clone();
-            request[bit / 8] ^= 1 << (bit % 8);
-            request
-        });
         let mut accepted = 0;
-        for damaged in cut.chain(flipped) {
+        for damaged in damaged(&request) {
             if let Some(batches) = in_place(&damaged) {
                 accepted += 1;
                 assert_eq!(Some(batches), by_prost(&damaged), "{damaged:?}");
