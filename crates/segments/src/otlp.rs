@@ -875,46 +875,34 @@ fn exemplars_to_json(exemplars: &[crate::otel_proto::tonic::metrics::v1::Exempla
     if exemplars.is_empty() {
         return "[]".to_string();
     }
-    let arr: Vec<JsonValue> = exemplars
+    use crate::otel_proto::tonic::metrics::v1::exemplar::Value;
+
+    #[derive(serde::Serialize)]
+    struct Exemplar<'a> {
+        filtered_attributes: Attributes<'a>,
+        span_id: String,
+        time_unix_nano: u64,
+        trace_id: String,
+        value: Option<Number>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Number {
+        Int(i64),
+        Double(f64),
+    }
+    let arr: Vec<Exemplar<'_>> = exemplars
         .iter()
-        .map(|e| {
-            let mut map = serde_json::Map::new();
-            map.insert(
-                "trace_id".to_string(),
-                JsonValue::String(const_hex::encode(&e.trace_id)),
-            );
-            map.insert(
-                "span_id".to_string(),
-                JsonValue::String(const_hex::encode(&e.span_id)),
-            );
-            map.insert(
-                "time_unix_nano".to_string(),
-                JsonValue::Number(e.time_unix_nano.into()),
-            );
-            if let Some(filtered_attrs) =
-                any_value_to_json(&crate::otel_proto::tonic::common::v1::AnyValue {
-                    value: Some(
-                        crate::otel_proto::tonic::common::v1::any_value::Value::KvlistValue(
-                            crate::otel_proto::tonic::common::v1::KeyValueList {
-                                values: e.filtered_attributes.clone(),
-                            },
-                        ),
-                    ),
-                })
-            {
-                map.insert("filtered_attributes".to_string(), filtered_attrs);
-            }
-            let val = match &e.value {
-                Some(crate::otel_proto::tonic::metrics::v1::exemplar::Value::AsDouble(d)) => {
-                    JsonValue::Number(serde_json::Number::from_f64(*d).unwrap_or(0.into()))
-                }
-                Some(crate::otel_proto::tonic::metrics::v1::exemplar::Value::AsInt(i)) => {
-                    JsonValue::Number((*i).into())
-                }
-                None => JsonValue::Null,
-            };
-            map.insert("value".to_string(), val);
-            JsonValue::Object(map)
+        .map(|e| Exemplar {
+            filtered_attributes: Attributes::of(&e.filtered_attributes),
+            span_id: const_hex::encode(&e.span_id),
+            time_unix_nano: e.time_unix_nano,
+            trace_id: const_hex::encode(&e.trace_id),
+            value: e.value.as_ref().map(|value| match value {
+                Value::AsInt(i) => Number::Int(*i),
+                Value::AsDouble(d) if d.is_finite() => Number::Double(*d),
+                Value::AsDouble(_) => Number::Int(0),
+            }),
         })
         .collect();
     serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
@@ -1801,6 +1789,33 @@ mod tests {
             }],
         }
         .encode_to_vec()
+    }
+
+    #[test]
+    fn exemplars_are_json_with_sorted_keys() {
+        use crate::otel_proto::tonic::metrics::v1::{Exemplar, exemplar};
+
+        let exemplar = |value| Exemplar {
+            filtered_attributes: vec![],
+            time_unix_nano: 5,
+            span_id: vec![1; 8],
+            trace_id: vec![2; 16],
+            value,
+        };
+        let json = exemplars_to_json(&[
+            exemplar(Some(exemplar::Value::AsDouble(0.5))),
+            exemplar(Some(exemplar::Value::AsInt(-1))),
+            exemplar(Some(exemplar::Value::AsDouble(f64::NAN))),
+            exemplar(None),
+        ]);
+        let expected = ["0.5", "-1", "0", "null"].map(|value| {
+            format!(
+                r#"{{"filtered_attributes":{{}},"span_id":"{}","time_unix_nano":5,"trace_id":"{}","value":{value}}}"#,
+                "01".repeat(8),
+                "02".repeat(16)
+            )
+        });
+        assert_eq!(json, format!("[{}]", expected.join(",")));
     }
 
     type Batches = (RecordBatch, Option<RecordBatch>);
