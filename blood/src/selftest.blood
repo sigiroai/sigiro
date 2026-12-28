@@ -1,0 +1,73 @@
+/// DuckDB tests, as a program: `blood test` cannot target musl, which the DuckDB archive needs.
+/// A failed assertion traps, so the exit status is the verdict.
+namespace sigiro.selftest
+
+priv fn run(sql: str) -> sigiro.duckdb.Rows needs { sigiro.duckdb.Sys } fails { sigiro.duckdb.Error } {
+    let db = sigiro.duckdb.Db.open()?
+    let out = try db.query(sql)
+    db.close()
+    out?
+}
+
+priv fn values() needs { sigiro.duckdb.Sys } fails { sigiro.duckdb.Error } {
+    let got = run("SELECT 42 AS n, 'héllo' AS s, NULL AS z, '' AS e")?
+    assert got.columns == ["n", "s", "z", "e"]
+    assert got.rows == [[.Some("42"), .Some("héllo"), .None, .Some("")]]
+}
+
+priv fn bad_statement() needs { sigiro.duckdb.Sys } {
+    let got = try run("SELECT * FROM missing_table")
+    assert got is .Err(sigiro.duckdb.Error.Query(m)) && m.contains("missing_table")
+}
+
+priv fn nul_byte() needs { sigiro.duckdb.Sys } {
+    assert (try run("SELECT 1\0; DROP TABLE x")) is .Err(sigiro.duckdb.Error.Text)
+}
+
+/// A nested value must never pass for NULL.
+priv fn nested() needs { sigiro.duckdb.Sys } {
+    match try run("SELECT [1, 2] AS xs, {'a': 1} AS st") {
+        .Ok(rows) => { assert !(rows.rows[0][0] is .None) && !(rows.rows[0][1] is .None) }
+        .Err(e) => { assert e is sigiro.duckdb.Error.Unrenderable(_) }
+    }
+}
+
+priv fn extensions() needs { sigiro.duckdb.Sys } fails { sigiro.duckdb.Error } {
+    let got = run("SELECT extension_name FROM duckdb_extensions() WHERE loaded ORDER BY 1")?
+    for name in ["ducklake", "gatekeeper", "httpfs", "icu", "json", "parquet", "quackie_stack"] {
+        assert got.rows.any({ r => r[0] == .Some(name.clone()) })
+    }
+}
+
+/// Every table loads, and loading twice changes nothing.
+priv fn schema() needs { sigiro.duckdb.Sys } fails { sigiro.duckdb.Error } {
+    let db = sigiro.duckdb.Db.open()?
+    let out = try load_twice(db)
+    db.close()
+    let got = out?
+    assert got.rows == [[.Some("9"), .Some("144")]]
+}
+
+priv fn load_twice(db: sigiro.duckdb.Db) -> sigiro.duckdb.Rows needs { sigiro.duckdb.Sys } fails { sigiro.duckdb.Error } {
+    for _ in 0..2 {
+        for sql in sigiro.schema.statements("") { let _ = db.query(sql)? }
+    }
+    db.query("SELECT count(DISTINCT table_name), count(*) FROM information_schema.columns WHERE table_name LIKE 'sigiro%'")?
+}
+
+pub fn main() fails { sigiro.duckdb.Error } {
+    provide { std.sys.Host, sigiro.duckdb.Sys } {
+        values()?
+        std.sys.Stdio.eprintln("ok values")
+        bad_statement()
+        std.sys.Stdio.eprintln("ok bad_statement")
+        nul_byte()
+        std.sys.Stdio.eprintln("ok nul_byte")
+        nested()
+        std.sys.Stdio.eprintln("ok nested")
+        extensions()?
+        std.sys.Stdio.eprintln("ok extensions")
+        schema()?
+        std.sys.Stdio.eprintln("ok schema")
+    }
+}

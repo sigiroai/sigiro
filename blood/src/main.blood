@@ -1,0 +1,29 @@
+namespace sigiro
+
+/// `sigiro SQL`: run one statement against an empty in-memory database.
+pub fn main() -> u8 {
+    provide { std.sys.Host, sigiro.duckdb.Sys } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: sigiro SQL")
+            return 2
+        }
+        match try run(args[0]) {
+            .Ok(rows) => {
+                std.sys.Stdio.eprintln("$rows")
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: $e")
+                1
+            }
+        }
+    }
+}
+
+priv fn run(sql: str) -> sigiro.duckdb.Rows needs { sigiro.duckdb.Sys } fails { sigiro.duckdb.Error } {
+    let db = sigiro.duckdb.Db.open()?
+    let out = try db.query(sql)
+    db.close()
+    out?
+}

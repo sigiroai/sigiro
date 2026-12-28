@@ -1,0 +1,29 @@
+/// sigiro's Blood port. DuckDB is the same static archive the Rust binary links.
+Package {
+    name: "sigiro"
+    entry: "sigiro.main"
+    src: "src"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: [
+            "duckdb_register_static_extensions",
+            "duckdb_open",
+            "duckdb_close",
+            "duckdb_connect",
+            "duckdb_disconnect",
+            "duckdb_query",
+            "duckdb_destroy_result",
+            "duckdb_result_error",
+            "duckdb_column_count",
+            "duckdb_row_count",
+            "duckdb_column_name",
+            "duckdb_value_is_null",
+            "duckdb_value_varchar",
+            "duckdb_free",
+        ]
+        linux: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["duckdb_static", "stdc++"]
+        }
+    }
+}
