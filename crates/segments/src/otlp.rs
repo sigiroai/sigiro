@@ -14,7 +14,7 @@ use crate::otel_proto::tonic::{
     resource::v1::Resource,
 };
 use crate::span_values::SpanValueBuilders;
-use crate::{SpanId, TraceId, timestamp_builder, timestamp_field};
+use crate::{timestamp_builder, timestamp_field};
 
 #[inline]
 fn nanos_to_micros(nanos: i64) -> i64 {
@@ -87,6 +87,31 @@ impl SkippedMetrics {
         }
         reasons.join("; ")
     }
+}
+
+/// An ID of exactly `N` bytes, not all zero, as lowercase hex: the text [`crate::TraceId`] and
+/// [`crate::SpanId`] accept, without allocating it for every row.
+fn hex_id<const N: usize>(name: &str, id: &[u8]) -> Result<const_hex::Buffer<N>, DecodeError> {
+    let id = <&[u8; N]>::try_from(id)
+        .ok()
+        .filter(|id| **id != [0; N])
+        .ok_or_else(|| {
+            DecodeError::Parse(format!("invalid {name}: expected {N} bytes, not all zero"))
+        })?;
+    let mut hex = const_hex::Buffer::new();
+    hex.format(id);
+    Ok(hex)
+}
+
+/// [`hex_id`], or `None` for an ID the sender left out.
+fn optional_hex_id<const N: usize>(
+    name: &str,
+    id: &[u8],
+) -> Result<Option<const_hex::Buffer<N>>, DecodeError> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    hex_id(name, id).map(Some)
 }
 
 /// The columns every row of one resource and scope shares, encoded once.
@@ -208,24 +233,13 @@ impl TraceBuilders {
         self.end_timestamp.append_value(nanos_to_micros(end));
         self.duration.append_value(nanos_to_micros(end - start));
 
-        let trace_id = TraceId::try_new(hex::encode(&span.trace_id))
-            .map_err(|error| DecodeError::Parse(format!("invalid trace_id: {error}")))?;
-        let span_id = SpanId::try_new(hex::encode(&span.span_id))
-            .map_err(|error| DecodeError::Parse(format!("invalid span_id: {error}")))?;
-        let parent_span_id = if span.parent_span_id.is_empty() {
-            None
-        } else {
-            Some(
-                SpanId::try_new(hex::encode(&span.parent_span_id)).map_err(|error| {
-                    DecodeError::Parse(format!("invalid parent_span_id: {error}"))
-                })?,
-            )
-        };
-
-        self.trace_id.append_value(trace_id.as_ref());
-        self.span_id.append_value(span_id.as_ref());
+        let trace_id = hex_id::<16>("trace_id", &span.trace_id)?;
+        let span_id = hex_id::<8>("span_id", &span.span_id)?;
+        let parent_span_id = optional_hex_id::<8>("parent_span_id", &span.parent_span_id)?;
+        self.trace_id.append_value(trace_id.as_str());
+        self.span_id.append_value(span_id.as_str());
         self.parent_span_id
-            .append_option(parent_span_id.as_ref().map(AsRef::as_ref));
+            .append_option(parent_span_id.as_ref().map(|id| id.as_str()));
 
         if span.trace_state.is_empty() {
             self.trace_state.append_null();
@@ -826,7 +840,7 @@ pub(crate) fn any_value_to_json(
             }
             Some(JsonValue::Object(map))
         }
-        Some(Value::BytesValue(bytes)) => Some(JsonValue::String(hex::encode(bytes))),
+        Some(Value::BytesValue(bytes)) => Some(JsonValue::String(const_hex::encode(bytes))),
         None => None,
     }
 }
@@ -867,8 +881,8 @@ fn links_to_json(links: &[crate::otel_proto::tonic::trace::v1::span::Link]) -> S
         .iter()
         .map(|l| Link {
             attributes: Attributes::new(&l.attributes),
-            span_id: hex::encode(&l.span_id),
-            trace_id: hex::encode(&l.trace_id),
+            span_id: const_hex::encode(&l.span_id),
+            trace_id: const_hex::encode(&l.trace_id),
             trace_state: &l.trace_state,
         })
         .collect();
@@ -885,11 +899,11 @@ fn exemplars_to_json(exemplars: &[crate::otel_proto::tonic::metrics::v1::Exempla
             let mut map = serde_json::Map::new();
             map.insert(
                 "trace_id".to_string(),
-                JsonValue::String(hex::encode(&e.trace_id)),
+                JsonValue::String(const_hex::encode(&e.trace_id)),
             );
             map.insert(
                 "span_id".to_string(),
-                JsonValue::String(hex::encode(&e.span_id)),
+                JsonValue::String(const_hex::encode(&e.span_id)),
             );
             map.insert(
                 "time_unix_nano".to_string(),
@@ -988,30 +1002,16 @@ impl LogBuilders {
             time
         };
 
-        let trace_id = if log.trace_id.is_empty() {
-            None
-        } else {
-            Some(
-                TraceId::try_new(hex::encode(&log.trace_id))
-                    .map_err(|error| DecodeError::Parse(format!("invalid trace_id: {error}")))?,
-            )
-        };
-        let span_id = if log.span_id.is_empty() {
-            None
-        } else {
-            Some(
-                SpanId::try_new(hex::encode(&log.span_id))
-                    .map_err(|error| DecodeError::Parse(format!("invalid span_id: {error}")))?,
-            )
-        };
+        let trace_id = optional_hex_id::<16>("trace_id", &log.trace_id)?;
+        let span_id = optional_hex_id::<8>("span_id", &log.span_id)?;
 
         self.timestamp.append_value(nanos_to_micros(timestamp));
         self.observed_timestamp
             .append_value(nanos_to_micros(observed));
         self.trace_id
-            .append_option(trace_id.as_ref().map(AsRef::as_ref));
+            .append_option(trace_id.as_ref().map(|id| id.as_str()));
         self.span_id
-            .append_option(span_id.as_ref().map(AsRef::as_ref));
+            .append_option(span_id.as_ref().map(|id| id.as_str()));
 
         self.event_name.append_value(&log.event_name);
         self.service_name.append_value(&origin.service_name);
@@ -1729,6 +1729,33 @@ mod tests {
     use super::*;
     use crate::otel_proto::tonic::common::v1::{AnyValue, any_value::Value};
     use crate::otel_proto::tonic::trace::v1::span::Event;
+
+    #[test]
+    fn an_id_is_stored_only_if_its_type_accepts_it() {
+        let accepts = |id: &[u8]| crate::SpanId::try_new(const_hex::encode(id)).is_ok();
+        for id in [
+            &[0u8; 8][..],
+            &[0, 0, 0, 0, 0, 0, 0, 0xaf],
+            &[1; 7],
+            &[1; 16],
+            &[],
+        ] {
+            let hex = hex_id::<8>("span_id", id);
+            assert_eq!(hex.is_ok(), accepts(id), "{id:?}");
+            if let Ok(hex) = hex {
+                assert_eq!(hex.as_str(), const_hex::encode(id));
+            }
+        }
+        assert!(
+            optional_hex_id::<8>("parent_span_id", &[])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            hex_id::<16>("trace_id", &[1; 8]).unwrap_err().to_string(),
+            "parse error: invalid trace_id: expected 16 bytes, not all zero"
+        );
+    }
 
     /// `serde_json` parses this number one digit off, so it must not be read back from text.
     #[test]

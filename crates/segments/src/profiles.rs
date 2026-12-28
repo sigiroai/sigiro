@@ -281,12 +281,12 @@ fn transform_profiles_request(
                 dict.link_table.len()
             ))
         })?;
-        let trace_id = TraceId::try_new(hex::encode(&link.trace_id)).map_err(|error| {
+        let trace_id = TraceId::try_new(const_hex::encode(&link.trace_id)).map_err(|error| {
             DecodeError::Parse(format!(
                 "invalid profile link trace_id at index {link_index}: {error}"
             ))
         })?;
-        let span_id = SpanId::try_new(hex::encode(&link.span_id)).map_err(|error| {
+        let span_id = SpanId::try_new(const_hex::encode(&link.span_id)).map_err(|error| {
             DecodeError::Parse(format!(
                 "invalid profile link span_id at index {link_index}: {error}"
             ))
@@ -333,7 +333,7 @@ fn transform_profiles_request(
                 let pid = if profile.profile_id.is_empty() {
                     ""
                 } else {
-                    pid_hex = hex::encode(&profile.profile_id);
+                    pid_hex = const_hex::encode(&profile.profile_id);
                     pid_hex.as_str()
                 };
 

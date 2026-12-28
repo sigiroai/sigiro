@@ -68,7 +68,7 @@ impl Serialize for Json<'_> {
                 serializer.collect_seq(array.values.iter().filter(|v| has_json(v)).map(Json))
             }
             Some(Value::KvlistValue(list)) => Attributes::new(&list.values).serialize(serializer),
-            Some(Value::BytesValue(bytes)) => serializer.serialize_str(&hex::encode(bytes)),
+            Some(Value::BytesValue(bytes)) => serializer.serialize_str(&const_hex::encode(bytes)),
         }
     }
 }

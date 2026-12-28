@@ -14,7 +14,6 @@ gen-tonic-messages = []
 arrow = { version = "60", default-features = false }
 base64 = "0.23"
 const-hex = "1.14"
-hex = "0.4.3"
 nutype = { version = "0.8", features = ["serde"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 prost = "0.14"

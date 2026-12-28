@@ -39,7 +39,7 @@ pub fn day_end_us(timestamp_us: i64) -> i64 {
 
 /// Hex of the first 16 bytes of the SHA-256 of a value's JSON encoding.
 pub fn value_hash(json: &str) -> String {
-    hex::encode(&Sha256::digest(json.as_bytes())[..16])
+    const_hex::encode(&Sha256::digest(json.as_bytes())[..16])
 }
 
 pub fn span_values_schema() -> Schema {

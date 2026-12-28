@@ -4553,7 +4553,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "const-hex",
- "hex",
  "nutype",
  "opentelemetry-proto 0.33.0",
  "opentelemetry-proto 0.33.1",
