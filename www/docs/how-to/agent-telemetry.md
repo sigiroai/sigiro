@@ -18,10 +18,10 @@ _your application_ at sigiro. Use both when you need both views.
 Install the public skill before you start the agent:
 
 ```bash
-npx skills add akshatagarwl/sigiro
+npx skills add sigiroai/sigiro
 ```
 
-The [`debug-with-sigiro` skill](https://github.com/akshatagarwl/sigiro/tree/main/skills/debug-with-sigiro)
+The [`debug-with-sigiro` skill](https://github.com/sigiroai/sigiro/tree/main/skills/debug-with-sigiro)
 teaches the agent how to inspect telemetry in sigiro. It installs into
 `~/.agents/skills`, which Claude Code, Codex and Pi read. It does not change the
 telemetry settings in this guide.

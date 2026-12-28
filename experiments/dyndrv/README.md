@@ -12,7 +12,7 @@ This directory is a separate flake, so the root flake, its lock and
 
 The raw evidence (build logs, exit statuses, derivation samples and timings)
 is kept at commit
-[`ac5315c`](https://github.com/akshatagarwl/sigiro/tree/ac5315cc399569496d6b6c6754775e9bc485000b/repro).
+[`ac5315c`](https://github.com/sigiroai/sigiro/tree/ac5315cc399569496d6b6c6754775e9bc485000b/repro).
 The upstream reports link to that commit, and the tag
 `experiments/nix-dyndrv-benchmark` keeps it reachable.
 

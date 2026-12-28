@@ -7,7 +7,7 @@ name: ci
 # build` at any main commit downloads instead of compiling.
 #
 # On main and v* tags, `release` then:
-# * publishes the commit's image as ghcr.io/akshatagarwl/sigiro:sha-<12 chars>,
+# * publishes the commit's image as ghcr.io/sigiroai/sigiro:sha-<12 chars>,
 #   from the binaries `build` just cached;
 # * when package.json carries a version with no v<version> tag yet (a release
 #   PR just merged), tags the commit and publishes the GitHub Release (three
@@ -293,7 +293,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          repo=ghcr.io/akshatagarwl/sigiro
+          repo=ghcr.io/sigiroai/sigiro
           refs=("$repo:sha-${GITHUB_SHA::12}")
           if [ -n "$TAG" ]; then refs+=("$repo:${TAG#v}" "$repo:latest"); fi
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin

@@ -141,7 +141,7 @@ from `Cargo.toml`.
   field (upstream PR #198); return upstream once that fix is merged.
 * `image-check.nix`: sandboxed config, ownership, layer and binary-identity
   checks, run by `nix flake check` without Docker or network access.
-* `publish-image.nix`: `nix run .#publish-image -- ghcr.io/akshatagarwl/sigiro:<tag>`
+* `publish-image.nix`: `nix run .#publish-image -- ghcr.io/sigiroai/sigiro:<tag>`
   pushes the linux/amd64 and linux/arm64 images as `<tag>-amd64` and
   `<tag>-arm64`, then makes `<tag>` an index over both, skipping blobs the
   registry already has (log in with `docker login` first). Each binary is

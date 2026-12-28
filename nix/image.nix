@@ -1,4 +1,4 @@
-# The container image (ghcr.io/akshatagarwl/sigiro): the static binary and
+# The container image (ghcr.io/sigiroai/sigiro): the static binary and
 # nothing else. It keeps the contract of the distroless image it replaced: the
 # binary at /usr/local/bin/sigiro, data in /var/lib/sigiro, user nonroot
 # (65532), the shell-free healthcheck, and `serve` by default.
@@ -30,7 +30,7 @@ let
   '';
 in
 nix2container.buildImage {
-  name = "ghcr.io/akshatagarwl/sigiro";
+  name = "ghcr.io/sigiroai/sigiro";
   # One tag per platform. The published `version` tag is a multi-platform
   # index over these (nix/publish-image.nix).
   tag = "${version}-${architecture}";

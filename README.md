@@ -14,10 +14,10 @@ yours the CLI or MCP server and it can investigate your telemetry the same way i
 already reasons about data. When you'd rather look for yourself, the dashboard
 is right there.
 
-[Website](https://sigiro.com) · [Quickstart](https://sigiro.com/docs/tutorials/quickstart) · [Documentation](https://sigiro.com/docs) · [Releases](https://github.com/akshatagarwl/sigiro/releases) · [Contributing](CONTRIBUTING.md)
+[Website](https://sigiro.com) · [Quickstart](https://sigiro.com/docs/tutorials/quickstart) · [Documentation](https://sigiro.com/docs) · [Releases](https://github.com/sigiroai/sigiro/releases) · [Contributing](CONTRIBUTING.md)
 
-[![Latest release](https://img.shields.io/github/v/release/akshatagarwl/sigiro)](https://github.com/akshatagarwl/sigiro/releases/latest)
-[![ci](https://github.com/akshatagarwl/sigiro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/akshatagarwl/sigiro/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/sigiroai/sigiro)](https://github.com/sigiroai/sigiro/releases/latest)
+[![ci](https://github.com/sigiroai/sigiro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sigiroai/sigiro/actions/workflows/ci.yml)
 [![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue)](LICENSE.md)
 
 ![Dashboard overview: requests, errors, latency and log volume for two small demo services](docs/assets/dashboard-overview.png)
@@ -64,7 +64,7 @@ service under its own `sigiro` user, with data in `/var/lib/sigiro`:
 
 ```nix
 {
-  inputs.sigiro.url = "github:akshatagarwl/sigiro";
+  inputs.sigiro.url = "github:sigiroai/sigiro";
 
   outputs = { nixpkgs, sigiro, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
@@ -205,7 +205,7 @@ Give your agent the MCP server (`list_services`, `describe_service`, `run_query`
 
 ```bash
 claude mcp add --transport http sigiro http://localhost:9999/mcp   # or: codex/pi mcp add sigiro --url …
-npx skills add akshatagarwl/sigiro
+npx skills add sigiroai/sigiro
 ```
 
 Check that data is arriving:
@@ -224,7 +224,7 @@ The CLI prints JSON. The tables are listed in the
 
 sigiro is built to run on your own machine or server. A hosted beta exists at
 [sigiro.com](https://sigiro.com), but it is frozen: it keeps running and gets no
-new features ([#147](https://github.com/akshatagarwl/sigiro/issues/147)).
+new features ([#147](https://github.com/sigiroai/sigiro/issues/147)).
 
 Docs: <https://sigiro.com/docs>.
 
@@ -235,7 +235,7 @@ aarch64 Linux and on Apple silicon. Everything is pinned, and the build runs fro
 locked inputs in an offline sandbox.
 
 ```bash
-git clone https://github.com/akshatagarwl/sigiro.git
+git clone https://github.com/sigiroai/sigiro.git
 cd sigiro
 nix build                          # ./result/bin/sigiro, dashboard and docs built in
 SIGIRO_BIND=127.0.0.1 ./result/bin/sigiro serve

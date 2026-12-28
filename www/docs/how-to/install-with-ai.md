@@ -18,10 +18,10 @@ runs your package manager.
 Install the public skill before you start the agent:
 
 ```bash
-npx skills add akshatagarwl/sigiro
+npx skills add sigiroai/sigiro
 ```
 
-The [`debug-with-sigiro` skill](https://github.com/akshatagarwl/sigiro/tree/main/skills/debug-with-sigiro) teaches the
+The [`debug-with-sigiro` skill](https://github.com/sigiroai/sigiro/tree/main/skills/debug-with-sigiro) teaches the
 agent how to use sigiro after telemetry arrives. This guide stays focused on
 instrumentation.
 
