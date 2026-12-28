@@ -700,6 +700,14 @@ struct Simulated {
     stall: bool,
 }
 
+/// Open each project's database before a test times its requests. The first request for a project
+/// opens it, which no request deadline covers and which takes seconds on a busy machine.
+async fn open_writers(router: &MsgRouter, projects: impl Iterator<Item = String>) {
+    for project in projects {
+        router.writer(&project).await.unwrap();
+    }
+}
+
 /// Send every request at once, each retried with its own request key until
 /// it is acknowledged, while some commits stall until the watchdog
 /// interrupts them. Returns the logs stored per project.
@@ -719,6 +727,7 @@ fn run_schedule(schedule: &[Simulated]) -> Vec<i64> {
         Arc::new(router(&pool, Duration::from_secs(60)).with_deadlines(commit_wait, limits));
     let project = |index: usize| format!("sim{index}");
     runtime.block_on(async {
+        open_writers(&router, schedule.iter().map(|r| project(r.project))).await;
         let sends: Vec<_> = schedule
             .iter()
             .enumerate()
