@@ -3,11 +3,14 @@ use std::sync::Arc;
 use arrow::array::{Int64Array, ListBuilder, StringBuilder, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use prost::Message;
-use serde_json::{Map, Value as JsonValue};
+use sigiro_otlp::buffa::{LazyMessageView, LazyRepeatedView, RepeatedView};
+use sigiro_otlp::collector::profiles::v1development::ExportProfilesServiceRequestLazyView;
+use sigiro_otlp::profiles::v1development::{
+    FunctionLazyView, KeyValueAndUnitLazyView, LineLazyView, LinkLazyView,
+    ProfilesDictionaryLazyView, StackLazyView,
+};
 
-use crate::otel_proto::tonic::collector::profiles::v1development::ExportProfilesServiceRequest;
-use crate::otel_proto::tonic::profiles::v1development::ProfilesDictionary;
+use crate::attributes::{Attributes, Value, decode_attributes};
 use crate::{DecodeError, SpanId, TraceId};
 
 /// Frames kept per stack (leaf side). Deeper stacks lose their outermost
@@ -20,7 +23,49 @@ const MAX_FRAMES: usize = 512;
 const PROFILE_NAME_ATTR: &str = "go.pprof.name";
 
 pub fn transform_otlp_profiles(bytes: &[u8]) -> Result<RecordBatch, DecodeError> {
-    transform_profiles_request(ExportProfilesServiceRequest::decode(bytes)?)
+    transform_profiles_request(crate::otlp::decode(bytes)?)
+}
+
+/// The tables samples point into, decoded once because every sample looks things up in them.
+struct Dictionary<'a> {
+    string_table: RepeatedView<'a, &'a str>,
+    stack_table: Vec<StackLazyView<'a>>,
+    location_table: Vec<Location<'a>>,
+    function_table: Vec<FunctionLazyView<'a>>,
+    link_table: Vec<LinkLazyView<'a>>,
+    attribute_table: Vec<KeyValueAndUnitLazyView<'a>>,
+}
+
+struct Location<'a> {
+    address: u64,
+    lines: Vec<LineLazyView<'a>>,
+}
+
+fn table<'a, V: LazyMessageView<'a>>(
+    messages: &LazyRepeatedView<'a, V>,
+) -> Result<Vec<V>, DecodeError> {
+    Ok(messages.iter().collect::<Result<_, _>>()?)
+}
+
+impl<'a> Dictionary<'a> {
+    fn decode(dict: ProfilesDictionaryLazyView<'a>) -> Result<Self, DecodeError> {
+        let mut location_table = Vec::with_capacity(dict.location_table.len());
+        for location in &dict.location_table {
+            let location = location?;
+            location_table.push(Location {
+                address: location.address,
+                lines: table(&location.lines)?,
+            });
+        }
+        Ok(Self {
+            stack_table: table(&dict.stack_table)?,
+            location_table,
+            function_table: table(&dict.function_table)?,
+            link_table: table(&dict.link_table)?,
+            attribute_table: table(&dict.attribute_table)?,
+            string_table: dict.string_table,
+        })
+    }
 }
 
 /// Resolve pprofile dictionary encoding into flat profile rows as a RecordBatch.
@@ -161,29 +206,21 @@ impl Rows {
     }
 }
 
-fn labels_json(map: Map<String, JsonValue>) -> Option<String> {
-    if map.is_empty() {
-        None
-    } else {
-        Some(JsonValue::Object(map).to_string())
-    }
-}
-
 fn transform_profiles_request(
-    request: ExportProfilesServiceRequest,
+    request: ExportProfilesServiceRequestLazyView<'_>,
 ) -> Result<RecordBatch, DecodeError> {
     let mut rows = Rows::new();
-    let Some(dict) = request.dictionary else {
+    let Some(dict) = request.dictionary.get()? else {
         tracing::debug!("profiles request has no dictionary, returning empty batch");
         return rows.finish();
     };
-    let string_table = &dict.string_table;
+    let dict = Dictionary::decode(dict)?;
+    let string_table = &dict.string_table[..];
 
     let resolve_str = |idx: i32| -> Result<&str, DecodeError> {
         usize::try_from(idx)
             .ok()
-            .and_then(|i| string_table.get(i))
-            .map(String::as_str)
+            .and_then(|i| string_table.get(i).copied())
             .ok_or_else(|| {
                 DecodeError::Parse(format!(
                     "string_table index {idx} out of bounds (table has {} entries)",
@@ -198,8 +235,8 @@ fn transform_profiles_request(
     /// malformed profiles are rejected entirely.
     fn resolve_stack<'a>(
         stack_index: i32,
-        dict: &'a ProfilesDictionary,
-        string_table: &'a [String],
+        dict: &Dictionary<'_>,
+        string_table: &[&'a str],
     ) -> Result<Vec<std::borrow::Cow<'a, str>>, DecodeError> {
         let stack = usize::try_from(stack_index)
             .ok()
@@ -245,14 +282,14 @@ fn transform_profiles_request(
                     })?;
                 let name = usize::try_from(func.name_strindex)
                     .ok()
-                    .and_then(|i| string_table.get(i))
+                    .and_then(|i| string_table.get(i).copied())
                     .ok_or_else(|| {
                         DecodeError::Parse(format!(
                             "string_table index {} out of bounds for function name at stack {stack_index} frame {frame_pos} (table has {} entries)",
                             func.name_strindex, string_table.len()
                         ))
                     })?;
-                frames.push(std::borrow::Cow::Borrowed(name.as_str()));
+                frames.push(std::borrow::Cow::Borrowed(name));
             }
             if frames.len() >= MAX_FRAMES {
                 break;
@@ -264,7 +301,7 @@ fn transform_profiles_request(
 
     fn resolve_link(
         link_index: i32,
-        dict: &ProfilesDictionary,
+        dict: &Dictionary<'_>,
     ) -> Result<Option<(TraceId, SpanId)>, DecodeError> {
         if link_index == 0 {
             return Ok(None);
@@ -281,12 +318,12 @@ fn transform_profiles_request(
                 dict.link_table.len()
             ))
         })?;
-        let trace_id = TraceId::try_new(const_hex::encode(&link.trace_id)).map_err(|error| {
+        let trace_id = TraceId::try_new(const_hex::encode(link.trace_id)).map_err(|error| {
             DecodeError::Parse(format!(
                 "invalid profile link trace_id at index {link_index}: {error}"
             ))
         })?;
-        let span_id = SpanId::try_new(const_hex::encode(&link.span_id)).map_err(|error| {
+        let span_id = SpanId::try_new(const_hex::encode(link.span_id)).map_err(|error| {
             DecodeError::Parse(format!(
                 "invalid profile link span_id at index {link_index}: {error}"
             ))
@@ -295,8 +332,8 @@ fn transform_profiles_request(
         Ok(Some((trace_id, span_id)))
     }
 
-    let resolve_attrs = |indices: &[i32]| -> Result<Map<String, JsonValue>, DecodeError> {
-        let mut map = Map::new();
+    let resolve_attrs = |indices: &[i32]| -> Result<Attributes<'_>, DecodeError> {
+        let mut attributes = Vec::with_capacity(indices.len());
         for &idx in indices {
             let attr = usize::try_from(idx)
                 .ok()
@@ -308,41 +345,53 @@ fn transform_profiles_request(
                     ))
                 })?;
             let key = resolve_str(attr.key_strindex)?;
-            if let Some(value) = attr.value.as_ref().and_then(crate::otlp::any_value_to_json) {
-                map.insert(key.to_string(), value);
+            if let Some(value) = attr.value.get()?
+                && let Some(value) = Value::decode(&value)?
+            {
+                attributes.push((key, value));
             }
         }
-        Ok(map)
+        Ok(Attributes::new(attributes))
     };
 
     for rp in &request.resource_profiles {
-        let service_name = extract_service_name(rp.resource.as_ref())
+        let rp = rp?;
+        let resource = rp.resource.get()?;
+        let attributes = match &resource {
+            Some(resource) => decode_attributes(&resource.attributes)?,
+            None => Vec::new(),
+        };
+        let service_name = attributes
+            .iter()
+            .find_map(|(key, value)| match value {
+                Value::Str(name) if *key == "service.name" => Some(*name),
+                _ => None,
+            })
             .filter(|name| !name.is_empty())
             .unwrap_or(crate::otlp::UNKNOWN_SERVICE);
-
-        let res_attrs_json = rp
-            .resource
-            .as_ref()
-            .filter(|r| !r.attributes.is_empty())
-            .map(|r| crate::otlp::attrs_to_json(&r.attributes));
+        let res_attrs_json = resource
+            .filter(|resource| !resource.attributes.is_empty())
+            .map(|_| Attributes::new(attributes).to_json());
 
         for sp in &rp.scope_profiles {
-            for profile in &sp.profiles {
+            for profile in &sp?.profiles {
+                let profile = profile?;
                 let ts_us = (profile.time_unix_nano / 1000) as i64;
                 let pid_hex;
                 let pid = if profile.profile_id.is_empty() {
                     ""
                 } else {
-                    pid_hex = const_hex::encode(&profile.profile_id);
+                    pid_hex = const_hex::encode(profile.profile_id);
                     pid_hex.as_str()
                 };
 
                 let profile_attrs = resolve_attrs(&profile.attribute_indices)?;
-                let kind = profile_attrs
-                    .get(PROFILE_NAME_ATTR)
-                    .and_then(JsonValue::as_str);
+                let kind = match profile_attrs.get(PROFILE_NAME_ATTR) {
+                    Some(Value::Str(kind)) => Some(*kind),
+                    _ => None,
+                };
 
-                let (ptype, punit) = match profile.sample_type.as_ref() {
+                let (ptype, punit) = match profile.sample_type.get()? {
                     Some(st) => (
                         display_profile_type(kind, resolve_str(st.type_strindex)?),
                         resolve_str(st.unit_strindex)?,
@@ -351,9 +400,11 @@ fn transform_profiles_request(
                 };
 
                 for sample in &profile.samples {
+                    let sample = sample?;
                     let stack = resolve_stack(sample.stack_index, &dict, string_table)?;
                     let link = resolve_link(sample.link_index, &dict)?;
-                    let labels = labels_json(resolve_attrs(&sample.attribute_indices)?);
+                    let labels = resolve_attrs(&sample.attribute_indices)?;
+                    let labels = (!labels.is_empty()).then(|| labels.to_json());
 
                     let timestamp_count =
                         i64::try_from(sample.timestamps_unix_nano.len()).unwrap_or(i64::MAX);
@@ -381,22 +432,6 @@ fn transform_profiles_request(
     }
 
     rows.finish()
-}
-
-fn extract_service_name(
-    resource: Option<&crate::otel_proto::tonic::resource::v1::Resource>,
-) -> Option<&str> {
-    let resource = resource?;
-    for attr in &resource.attributes {
-        if attr.key == "service.name" {
-            let val = attr.value.as_ref()?;
-            let inner = val.value.as_ref()?;
-            if let crate::otel_proto::tonic::common::v1::any_value::Value::StringValue(s) = inner {
-                return Some(s.as_str());
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

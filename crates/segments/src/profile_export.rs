@@ -7,15 +7,15 @@
 
 use std::collections::HashMap;
 
-use prost::Message;
-
-use crate::otel_proto::tonic::collector::profiles::v1development::ExportProfilesServiceRequest;
-use crate::otel_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
-use crate::otel_proto::tonic::profiles::v1development::{
+use sigiro_otlp::buffa::Message;
+use sigiro_otlp::collector::profiles::v1development::ExportProfilesServiceRequest;
+use sigiro_otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue};
+use sigiro_otlp::oneof::any_value;
+use sigiro_otlp::profiles::v1development::{
     Function, KeyValueAndUnit, Line, Link, Location, Mapping, Profile, ProfilesDictionary,
     ResourceProfiles, Sample, ScopeProfiles, Stack, ValueType,
 };
-use crate::otel_proto::tonic::resource::v1::Resource;
+use sigiro_otlp::resource::v1::Resource;
 
 /// One frame of a stack. For an inlined call site, list the inlined function
 /// first and the function it was inlined into after it, as separate frames.
@@ -159,7 +159,7 @@ impl Dictionary {
         let i = index(self.dict.attribute_table.len());
         self.dict.attribute_table.push(KeyValueAndUnit {
             key_strindex: key,
-            value: Some(string_value(value)),
+            value: string_value(value).into(),
             unit_strindex: 0,
         });
         self.attributes.insert((key, value.to_string()), i);
@@ -180,8 +180,8 @@ pub fn encode_profiles_request(request: &ExportRequest) -> Vec<u8> {
         .profiles
         .iter()
         .map(|profile| Profile {
-            sample_type: Some(dict.value_type(&profile.sample_type)),
-            period_type: Some(dict.value_type(&profile.period_type)),
+            sample_type: dict.value_type(&profile.sample_type).into(),
+            period_type: dict.value_type(&profile.period_type).into(),
             period: profile.period,
             time_unix_nano: profile.time_unix_nano,
             duration_nano: profile.duration_nano,
@@ -210,7 +210,7 @@ pub fn encode_profiles_request(request: &ExportRequest) -> Vec<u8> {
             .iter()
             .map(|(key, value)| KeyValue {
                 key: key.clone(),
-                value: Some(string_value(value)),
+                value: string_value(value).into(),
                 ..KeyValue::default()
             })
             .collect(),
@@ -218,19 +218,20 @@ pub fn encode_profiles_request(request: &ExportRequest) -> Vec<u8> {
     };
     ExportProfilesServiceRequest {
         resource_profiles: vec![ResourceProfiles {
-            resource: Some(resource),
+            resource: resource.into(),
             scope_profiles: vec![ScopeProfiles {
-                scope: Some(InstrumentationScope {
+                scope: InstrumentationScope {
                     name: request.scope_name.clone(),
                     version: request.scope_version.clone(),
                     ..InstrumentationScope::default()
-                }),
+                }
+                .into(),
                 profiles,
                 schema_url: String::new(),
             }],
             schema_url: String::new(),
         }],
-        dictionary: Some(dict.dict),
+        dictionary: dict.dict.into(),
     }
     .encode_to_vec()
 }

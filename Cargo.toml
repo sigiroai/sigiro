@@ -60,14 +60,11 @@ rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 
 # OTLP ingest
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
-tonic-types = "0.14"
-prost = "0.14"
 arrow = "60"
 # Linked against nix/duckdb.nix: DuckDB built from source with every extension
 # sigiro uses compiled in. Keep it feature-free beyond these two: `bundled`,
 # `parquet` and `json` would compile a second DuckDB locally.
 duckdb = { version = "=1.20001.0", default-features = false, features = ["appender-arrow", "vscalar"] }
-opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "logs", "trace", "metrics", "profiles", "with-serde"] }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
@@ -129,6 +126,8 @@ tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_mall
 tikv-jemalloc-ctl = { version = "0.7", features = ["profiling"] }
 aho-corasick = "1"
 tiktoken-rs = { version = "0.12.1", default-features = false }
+sigiro-otlp = { version = "0.1.0", path = "crates/otlp" }
+tower = { version = "0.5.3", features = ["util"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

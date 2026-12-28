@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -6,18 +7,26 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
-use serde_json::Value as JsonValue;
-
-use crate::attributes::Attributes;
-use crate::logs::{LogRef, decode_log};
-use crate::otel_proto::tonic::{
-    common::v1::{InstrumentationScope, KeyValue},
-    resource::v1::Resource,
+use sigiro_otlp::buffa::{DecodeOptions, LazyMessageView, LazyRepeatedView};
+use sigiro_otlp::collector::{
+    logs::v1::ExportLogsServiceRequestLazyView, metrics::v1::ExportMetricsServiceRequestLazyView,
+    trace::v1::ExportTraceServiceRequestLazyView,
 };
-use crate::request::decode_request;
+use sigiro_otlp::common::v1::InstrumentationScopeLazyView;
+use sigiro_otlp::lazy_oneof::{exemplar, metric::Data, number_data_point};
+use sigiro_otlp::logs::v1::LogRecordLazyView;
+use sigiro_otlp::metrics::v1::{
+    ExemplarLazyView, ExponentialHistogramDataPointLazyView, HistogramDataPointLazyView,
+    NumberDataPointLazyView,
+};
+use sigiro_otlp::resource::v1::ResourceLazyView;
+use sigiro_otlp::trace::v1::{
+    SpanLazyView,
+    span::{EventLazyView, LinkLazyView},
+};
+
+use crate::attributes::{Attributes, Value, decode_attributes};
 use crate::span_values::SpanValueBuilders;
-use crate::spans::{SpanRef, decode_span};
-use crate::wire::Refused;
 use crate::{timestamp_builder, timestamp_field};
 
 #[inline]
@@ -34,7 +43,7 @@ pub enum InputFormat {
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
     #[error("protobuf decode error: {0}")]
-    Protobuf(#[from] prost::DecodeError),
+    Protobuf(#[from] sigiro_otlp::buffa::DecodeError),
     #[error("json decode error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("parse error: {0}")]
@@ -130,16 +139,41 @@ struct Origin {
 }
 
 impl Origin {
-    fn new(resource: Option<&Resource>, scope: Option<&InstrumentationScope>) -> Self {
-        Self {
-            service_name: service_name_or_unknown(resource),
-            service_namespace: extract_string_attr(resource, "service.namespace"),
-            service_instance_id: extract_string_attr(resource, "service.instance.id"),
-            resource_attributes: attrs_to_json(resource.map_or(&[], |r| &r.attributes)),
-            scope_name: scope.map(|s| s.name.clone()),
-            scope_version: scope.map(|s| s.version.clone()),
-            scope_attributes: attrs_to_json(scope.map_or(&[], |s| &s.attributes)),
-        }
+    /// The resource's columns, read once however many scopes it has.
+    fn new(resource: Option<&ResourceLazyView<'_>>) -> Result<Self, DecodeError> {
+        let resource = match resource {
+            Some(resource) => decode_attributes(&resource.attributes)?,
+            None => Vec::new(),
+        };
+        let text = |name: &str| {
+            resource.iter().find_map(|(key, value)| match value {
+                Value::Str(text) if *key == name && !text.is_empty() => Some((*text).to_owned()),
+                _ => None,
+            })
+        };
+        Ok(Self {
+            service_name: text("service.name").unwrap_or_else(|| UNKNOWN_SERVICE.to_owned()),
+            service_namespace: text("service.namespace"),
+            service_instance_id: text("service.instance.id"),
+            resource_attributes: Attributes::new(resource).to_json(),
+            scope_name: None,
+            scope_version: None,
+            scope_attributes: "{}".to_owned(),
+        })
+    }
+
+    /// Move on to the resource's next scope.
+    fn enter(
+        &mut self,
+        scope: Option<InstrumentationScopeLazyView<'_>>,
+    ) -> Result<(), DecodeError> {
+        self.scope_name = scope.as_ref().map(|s| s.name.to_owned());
+        self.scope_version = scope.as_ref().map(|s| s.version.to_owned());
+        self.scope_attributes = match &scope {
+            Some(scope) => Attributes::decode(&scope.attributes)?.to_json(),
+            None => "{}".to_owned(),
+        };
+        Ok(())
     }
 }
 
@@ -211,7 +245,7 @@ impl TraceBuilders {
         }
     }
 
-    fn append_span(&mut self, span: SpanRef<'_>, origin: &Origin) -> Result<(), DecodeError> {
+    fn append_span(&mut self, span: &SpanLazyView<'_>, origin: &Origin) -> Result<(), DecodeError> {
         let start = i64::try_from(span.start_time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
                 "timestamp overflow: start_time_unix_nano {} exceeds i64::MAX",
@@ -259,13 +293,14 @@ impl TraceBuilders {
             ));
         }
         self.span_name.append_value(span.name);
-        self.span_kind.append_value(span.kind);
+        self.span_kind.append_value(span.kind.to_i32());
 
-        self.status_code.append_value(span.status_code);
-        if span.status_message.is_empty() {
+        let status = span.status.get_or_default()?;
+        self.status_code.append_value(status.code.to_i32());
+        if status.message.is_empty() {
             self.status_message.append_null();
         } else {
-            self.status_message.append_value(span.status_message);
+            self.status_message.append_value(status.message);
         }
 
         self.resource_attributes
@@ -274,21 +309,22 @@ impl TraceBuilders {
         self.scope_version
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
+        let attributes = decode_attributes(&span.attributes)?;
         match &mut self.values {
             None => self
                 .span_attributes
-                .append_value(Attributes::new(span.attributes).to_json()),
+                .append_value(Attributes::new(attributes).to_json()),
             Some(values) => {
                 let (inline, refs) = values
-                    .split(span.attributes, nanos_to_micros(start))
+                    .split(attributes, nanos_to_micros(start))
                     .map_err(DecodeError::Json)?;
                 self.span_attributes.append_value(inline);
                 self.span_attribute_refs.append_option(refs);
             }
         }
 
-        self.events_json.append_value(events_to_json(&span.events));
-        self.links_json.append_value(links_to_json(&span.links));
+        self.events_json.append_value(events_to_json(&span.events)?);
+        self.links_json.append_value(links_to_json(&span.links)?);
 
         self.dropped_attributes_count
             .append_value(span.dropped_attributes_count as i32);
@@ -357,23 +393,44 @@ pub fn transform_logs(
     bytes: &[u8],
     format: InputFormat,
 ) -> Result<(RecordBatch, u64), DecodeError> {
-    use prost::Message;
-
-    let (builders, rejected) = match format {
-        InputFormat::Protobuf => match append_logs_in_place(bytes) {
-            Ok(appended) => appended,
-            Err(Refused) => append_logs(Message::decode(bytes)?),
-        },
-        InputFormat::Json => append_logs(serde_json::from_slice(bytes)?),
-    };
+    let from_json;
+    let request: ExportLogsServiceRequestLazyView<'_> = decode(match format {
+        InputFormat::Protobuf => bytes,
+        InputFormat::Json => {
+            from_json = crate::json::logs(bytes)?;
+            &from_json
+        }
+    })?;
+    let mut builders = LogBuilders::new();
+    let mut rejected = 0;
+    for resource_logs in &request.resource_logs {
+        let resource_logs = resource_logs?;
+        let mut origin = Origin::new(resource_logs.resource.get()?.as_ref())?;
+        for scope_logs in &resource_logs.scope_logs {
+            let scope_logs = scope_logs?;
+            origin.enter(scope_logs.scope.get()?)?;
+            for log in &scope_logs.log_records {
+                match builders.append_log(&log?, &origin) {
+                    Ok(()) => {}
+                    Err(DecodeError::Protobuf(error)) => return Err(error.into()),
+                    Err(error) => {
+                        rejected += 1;
+                        tracing::debug!("skipping unusable log record: {error}");
+                    }
+                }
+            }
+        }
+    }
     Ok((builders.finish()?, rejected))
 }
 
-pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatches, DecodeError> {
-    match format {
-        InputFormat::Protobuf => decode_metrics_protobuf(bytes),
-        InputFormat::Json => decode_metrics_json(bytes),
-    }
+/// Read a request without copying it. Its size was limited when it was received, and what decoding
+/// allocates is proportional to that, so buffa's own limit on repeated fields is lifted: it would
+/// refuse large but valid requests.
+pub(crate) fn decode<'a, M: LazyMessageView<'a>>(request: &'a [u8]) -> Result<M, DecodeError> {
+    Ok(DecodeOptions::new()
+        .with_element_memory_limit(usize::MAX)
+        .decode_lazy_view(request)?)
 }
 
 fn decode_traces(
@@ -381,28 +438,23 @@ fn decode_traces(
     format: InputFormat,
     split_values: bool,
 ) -> Result<TraceBuilders, DecodeError> {
-    use prost::Message;
-
-    let request = match format {
-        InputFormat::Protobuf => match append_in_place(TraceBuilders::new(split_values), bytes) {
-            Ok(builders) => return Ok(builders),
-            Err(Refused) => Message::decode(bytes)?,
-        },
-        InputFormat::Json => serde_json::from_slice(bytes)?,
-    };
-    append_request(TraceBuilders::new(split_values), request)
-}
-
-/// Append every span without decoding the request into its own structs first. When this refuses a
-/// request, [`append_request`] decides whether to accept it and says what is wrong if not.
-fn append_in_place(mut builders: TraceBuilders, request: &[u8]) -> Result<TraceBuilders, Refused> {
-    for resource in decode_request(request)? {
-        for scope in resource.scopes {
-            let origin = Origin::new(resource.resource.as_ref(), scope.scope.as_ref());
-            for span in scope.records {
-                builders
-                    .append_span(decode_span(span)?, &origin)
-                    .map_err(|_| Refused)?;
+    let from_json;
+    let request: ExportTraceServiceRequestLazyView<'_> = decode(match format {
+        InputFormat::Protobuf => bytes,
+        InputFormat::Json => {
+            from_json = crate::json::traces(bytes)?;
+            &from_json
+        }
+    })?;
+    let mut builders = TraceBuilders::new(split_values);
+    for resource_spans in &request.resource_spans {
+        let resource_spans = resource_spans?;
+        let mut origin = Origin::new(resource_spans.resource.get()?.as_ref())?;
+        for scope_spans in &resource_spans.scope_spans {
+            let scope_spans = scope_spans?;
+            origin.enter(scope_spans.scope.get()?)?;
+            for span in &scope_spans.spans {
+                builders.append_span(&span?, &origin)?;
             }
         }
     }
@@ -436,131 +488,70 @@ pub fn transform_traces_split(
     })
 }
 
-fn append_request(
-    mut builders: TraceBuilders,
-    request: crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest,
-) -> Result<TraceBuilders, DecodeError> {
-    for resource_spans in request.resource_spans {
-        let resource = resource_spans.resource.as_ref();
-        for scope_spans in resource_spans.scope_spans {
-            let origin = Origin::new(resource, scope_spans.scope.as_ref());
-            for span in scope_spans.spans {
-                builders.append_span(SpanRef::from(&span), &origin)?;
-            }
+pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatches, DecodeError> {
+    let from_json;
+    let request: ExportMetricsServiceRequestLazyView<'_> = decode(match format {
+        InputFormat::Protobuf => bytes,
+        InputFormat::Json => {
+            from_json = crate::json::metrics(bytes)?;
+            &from_json
         }
-    }
-    Ok(builders)
-}
-
-/// The logs counterpart of [`append_in_place`], with the number of records that were skipped.
-fn append_logs_in_place(request: &[u8]) -> Result<(LogBuilders, u64), Refused> {
-    let mut builders = LogBuilders::new();
-    let mut rejected = 0;
-    for resource in decode_request(request)? {
-        for scope in resource.scopes {
-            let origin = Origin::new(resource.resource.as_ref(), scope.scope.as_ref());
-            for log in scope.records {
-                rejected += builders.append_or_skip(decode_log(log)?, &origin);
-            }
-        }
-    }
-    Ok((builders, rejected))
-}
-
-fn append_logs(
-    request: crate::otel_proto::tonic::collector::logs::v1::ExportLogsServiceRequest,
-) -> (LogBuilders, u64) {
-    let mut builders = LogBuilders::new();
-    let mut rejected: u64 = 0;
-
-    for resource_logs in request.resource_logs {
-        let resource = resource_logs.resource.as_ref();
-        for scope_logs in resource_logs.scope_logs {
-            let origin = Origin::new(resource, scope_logs.scope.as_ref());
-            for log in scope_logs.log_records {
-                rejected += builders.append_or_skip(LogRef::from(&log), &origin);
-            }
-        }
-    }
-    (builders, rejected)
-}
-
-fn decode_metrics_protobuf(bytes: &[u8]) -> Result<MetricBatches, DecodeError> {
-    use crate::otel_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-    use prost::Message;
-
-    let request = ExportMetricsServiceRequest::decode(bytes)?;
-    decode_metrics_request(request, false)
-}
-
-fn decode_metrics_json(bytes: &[u8]) -> Result<MetricBatches, DecodeError> {
-    use crate::otel_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-
-    let request: ExportMetricsServiceRequest = serde_json::from_slice(bytes)?;
-    decode_metrics_request(request, true)
-}
-
-fn decode_metrics_request(
-    request: crate::otel_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
-    reject_missing_data: bool,
-) -> Result<MetricBatches, DecodeError> {
-    use crate::otel_proto::tonic::metrics::v1::metric::Data;
-
+    })?;
     let mut gauge = GaugeBuilders::new();
     let mut sum = SumBuilders::new();
     let mut histogram = HistogramBuilders::new();
     let mut exp_histogram = ExpHistogramBuilders::new();
     let mut skipped = SkippedMetrics::default();
 
-    for resource_metrics in request.resource_metrics {
-        let resource = resource_metrics.resource.as_ref();
-        for scope_metrics in resource_metrics.scope_metrics {
-            let origin = Origin::new(resource, scope_metrics.scope.as_ref());
-            for metric in scope_metrics.metrics {
+    for resource_metrics in &request.resource_metrics {
+        let resource_metrics = resource_metrics?;
+        let mut origin = Origin::new(resource_metrics.resource.get()?.as_ref())?;
+        for scope_metrics in &resource_metrics.scope_metrics {
+            let scope_metrics = scope_metrics?;
+            origin.enter(scope_metrics.scope.get()?)?;
+            for metric in &scope_metrics.metrics {
+                let metric = metric?;
                 let ctx = MetricContext {
-                    name: &metric.name,
-                    description: &metric.description,
-                    unit: &metric.unit,
+                    name: metric.name,
+                    description: metric.description,
+                    unit: metric.unit,
                     origin: &origin,
                 };
-
-                match metric.data {
-                    Some(Data::Gauge(g)) => {
-                        for point in g.data_points {
+                match &metric.data {
+                    Some(Data::Gauge(data)) => {
+                        for point in &data.get_or_default()?.data_points {
+                            let point = point?;
                             if !gauge.append(&point, &ctx)? {
                                 track_skipped_value(&point.value, &mut skipped);
                             }
                         }
                     }
-                    Some(Data::Sum(s)) => {
-                        let temporality = s.aggregation_temporality;
-                        let monotonic = s.is_monotonic;
-                        for point in s.data_points {
-                            if !sum.append(&point, &ctx, temporality, monotonic)? {
+                    Some(Data::Sum(data)) => {
+                        let data = data.get_or_default()?;
+                        let temporality = data.aggregation_temporality.to_i32();
+                        for point in &data.data_points {
+                            let point = point?;
+                            if !sum.append(&point, &ctx, temporality, data.is_monotonic)? {
                                 track_skipped_value(&point.value, &mut skipped);
                             }
                         }
                     }
-                    Some(Data::Histogram(h)) => {
-                        let temporality = h.aggregation_temporality;
-                        for point in h.data_points {
-                            histogram.append(&point, &ctx, temporality)?;
+                    Some(Data::Histogram(data)) => {
+                        let data = data.get_or_default()?;
+                        let temporality = data.aggregation_temporality.to_i32();
+                        for point in &data.data_points {
+                            histogram.append(&point?, &ctx, temporality)?;
                         }
                     }
-                    Some(Data::ExponentialHistogram(eh)) => {
-                        let temporality = eh.aggregation_temporality;
-                        for point in eh.data_points {
-                            exp_histogram.append(&point, &ctx, temporality)?;
+                    Some(Data::ExponentialHistogram(data)) => {
+                        let data = data.get_or_default()?;
+                        let temporality = data.aggregation_temporality.to_i32();
+                        for point in &data.data_points {
+                            exp_histogram.append(&point?, &ctx, temporality)?;
                         }
                     }
-                    Some(Data::Summary(s)) => {
-                        skipped.summaries += s.data_points.len();
-                    }
-                    None if reject_missing_data => {
-                        return Err(DecodeError::Parse(format!(
-                            "metric {:?} is missing or has malformed metric data; expected exactly one of gauge, sum, histogram, exponentialHistogram, or summary",
-                            metric.name
-                        )));
+                    Some(Data::Summary(data)) => {
+                        skipped.summaries += data.get_or_default()?.data_points.len();
                     }
                     None => {}
                 }
@@ -569,35 +560,18 @@ fn decode_metrics_request(
     }
 
     Ok(MetricBatches {
-        gauge: gauge
-            .finish()
-            .map_err(|e| DecodeError::Parse(e.to_string()))?,
-        sum: sum
-            .finish()
-            .map_err(|e| DecodeError::Parse(e.to_string()))?,
-        histogram: histogram
-            .finish()
-            .map_err(|e| DecodeError::Parse(e.to_string()))?,
-        exp_histogram: exp_histogram
-            .finish()
-            .map_err(|e| DecodeError::Parse(e.to_string()))?,
+        gauge: gauge.finish()?,
+        sum: sum.finish()?,
+        histogram: histogram.finish()?,
+        exp_histogram: exp_histogram.finish()?,
         skipped,
     })
 }
 
-fn track_skipped_value(
-    value: &Option<crate::otel_proto::tonic::metrics::v1::number_data_point::Value>,
-    skipped: &mut SkippedMetrics,
-) {
+fn track_skipped_value(value: &Option<number_data_point::Value>, skipped: &mut SkippedMetrics) {
     match value {
-        Some(crate::otel_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(d))
-            if d.is_nan() =>
-        {
-            skipped.nan_values += 1
-        }
-        Some(crate::otel_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(d))
-            if d.is_infinite() =>
-        {
+        Some(number_data_point::Value::AsDouble(d)) if d.is_nan() => skipped.nan_values += 1,
+        Some(number_data_point::Value::AsDouble(d)) if d.is_infinite() => {
             skipped.infinity_values += 1
         }
         None => skipped.missing_values += 1,
@@ -760,99 +734,48 @@ fn exp_histogram_schema() -> Schema {
 }
 
 /// What OTel SDKs report when the application sets no `service.name`.
+///
+/// It is what a row gets when its resource has no `service.name`, or an empty one, whatever the
+/// signal. A placeholder such as `unknown_service:python3` is kept as sent because it names the
+/// process. Telemetry is never dropped for its service name, and no row has an empty one.
 pub(crate) const UNKNOWN_SERVICE: &str = "unknown_service";
 
-/// The resource's `service.name`, the same for every signal. A placeholder
-/// such as `unknown_service:python3` is kept as sent because it names the
-/// process; a missing or empty name becomes [`UNKNOWN_SERVICE`]. Telemetry is
-/// never dropped for its service name, and no row has an empty one.
-fn service_name_or_unknown(
-    resource: Option<&crate::otel_proto::tonic::resource::v1::Resource>,
-) -> String {
-    extract_string_attr(resource, "service.name")
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| UNKNOWN_SERVICE.to_owned())
-}
-
-fn extract_string_attr(
-    resource: Option<&crate::otel_proto::tonic::resource::v1::Resource>,
-    key: &str,
-) -> Option<String> {
-    resource.and_then(|r| {
-        r.attributes.iter().find_map(|kv| {
-            if kv.key == key {
-                kv.value.as_ref().and_then(|v| match &v.value {
-                    Some(crate::otel_proto::tonic::common::v1::any_value::Value::StringValue(
-                        s,
-                    )) if !s.is_empty() => Some(s.clone()),
-                    _ => None,
-                })
-            } else {
-                None
-            }
-        })
-    })
-}
-
-pub(crate) fn attrs_to_json(attrs: &[KeyValue]) -> String {
-    Attributes::of(attrs).to_json()
-}
-
-pub(crate) fn any_value_to_json(
-    av: &crate::otel_proto::tonic::common::v1::AnyValue,
-) -> Option<JsonValue> {
-    use crate::otel_proto::tonic::common::v1::any_value::Value;
-    match &av.value {
-        Some(Value::StringValue(s)) => Some(JsonValue::String(s.clone())),
-        Some(Value::StringValueStrindex(i)) => Some(JsonValue::Number((*i).into())),
-        Some(Value::BoolValue(b)) => Some(JsonValue::Bool(*b)),
-        Some(Value::IntValue(i)) => Some(JsonValue::Number((*i).into())),
-        Some(Value::DoubleValue(d)) => serde_json::Number::from_f64(*d).map(JsonValue::Number),
-        Some(Value::ArrayValue(arr)) => {
-            let values: Vec<JsonValue> = arr.values.iter().filter_map(any_value_to_json).collect();
-            Some(JsonValue::Array(values))
-        }
-        Some(Value::KvlistValue(kvlist)) => {
-            let mut map = serde_json::Map::new();
-            for kv in &kvlist.values {
-                if let Some(val) = &kv.value
-                    && let Some(json_val) = any_value_to_json(val)
-                {
-                    map.insert(kv.key.clone(), json_val);
-                }
-            }
-            Some(JsonValue::Object(map))
-        }
-        Some(Value::BytesValue(bytes)) => Some(JsonValue::String(const_hex::encode(bytes))),
-        None => None,
+/// JSON for a list of messages, or `[]` without decoding anything when there are none.
+fn list_to_json<'a, V: LazyMessageView<'a>, T: serde::Serialize>(
+    messages: &LazyRepeatedView<'a, V>,
+    item: impl Fn(V) -> Result<T, DecodeError>,
+) -> Result<String, DecodeError> {
+    if messages.is_empty() {
+        return Ok("[]".to_owned());
     }
+    let mut items = Vec::with_capacity(messages.len());
+    for message in messages {
+        items.push(item(message?)?);
+    }
+    Ok(serde_json::to_string(&items)?)
 }
 
-fn events_to_json(events: &[crate::otel_proto::tonic::trace::v1::span::Event]) -> String {
-    if events.is_empty() {
-        return "[]".to_string();
-    }
+fn events_to_json<'a>(
+    events: &LazyRepeatedView<'a, EventLazyView<'a>>,
+) -> Result<String, DecodeError> {
     #[derive(serde::Serialize)]
     struct Event<'a> {
         attributes: Attributes<'a>,
         name: &'a str,
         time_unix_nano: u64,
     }
-    let arr: Vec<Event<'_>> = events
-        .iter()
-        .map(|e| Event {
-            attributes: Attributes::of(&e.attributes),
-            name: &e.name,
-            time_unix_nano: e.time_unix_nano,
+    list_to_json(events, |event| {
+        Ok(Event {
+            attributes: Attributes::decode(&event.attributes)?,
+            name: event.name,
+            time_unix_nano: event.time_unix_nano,
         })
-        .collect();
-    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+    })
 }
 
-fn links_to_json(links: &[crate::otel_proto::tonic::trace::v1::span::Link]) -> String {
-    if links.is_empty() {
-        return "[]".to_string();
-    }
+fn links_to_json<'a>(
+    links: &LazyRepeatedView<'a, LinkLazyView<'a>>,
+) -> Result<String, DecodeError> {
     #[derive(serde::Serialize)]
     struct Link<'a> {
         attributes: Attributes<'a>,
@@ -860,24 +783,19 @@ fn links_to_json(links: &[crate::otel_proto::tonic::trace::v1::span::Link]) -> S
         trace_id: String,
         trace_state: &'a str,
     }
-    let arr: Vec<Link<'_>> = links
-        .iter()
-        .map(|l| Link {
-            attributes: Attributes::of(&l.attributes),
-            span_id: const_hex::encode(&l.span_id),
-            trace_id: const_hex::encode(&l.trace_id),
-            trace_state: &l.trace_state,
+    list_to_json(links, |link| {
+        Ok(Link {
+            attributes: Attributes::decode(&link.attributes)?,
+            span_id: const_hex::encode(link.span_id),
+            trace_id: const_hex::encode(link.trace_id),
+            trace_state: link.trace_state,
         })
-        .collect();
-    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+    })
 }
 
-fn exemplars_to_json(exemplars: &[crate::otel_proto::tonic::metrics::v1::Exemplar]) -> String {
-    if exemplars.is_empty() {
-        return "[]".to_string();
-    }
-    use crate::otel_proto::tonic::metrics::v1::exemplar::Value;
-
+fn exemplars_to_json<'a>(
+    exemplars: &LazyRepeatedView<'a, ExemplarLazyView<'a>>,
+) -> Result<String, DecodeError> {
     #[derive(serde::Serialize)]
     struct Exemplar<'a> {
         filtered_attributes: Attributes<'a>,
@@ -892,21 +810,19 @@ fn exemplars_to_json(exemplars: &[crate::otel_proto::tonic::metrics::v1::Exempla
         Int(i64),
         Double(f64),
     }
-    let arr: Vec<Exemplar<'_>> = exemplars
-        .iter()
-        .map(|e| Exemplar {
-            filtered_attributes: Attributes::of(&e.filtered_attributes),
-            span_id: const_hex::encode(&e.span_id),
-            time_unix_nano: e.time_unix_nano,
-            trace_id: const_hex::encode(&e.trace_id),
-            value: e.value.as_ref().map(|value| match value {
-                Value::AsInt(i) => Number::Int(*i),
-                Value::AsDouble(d) if d.is_finite() => Number::Double(*d),
-                Value::AsDouble(_) => Number::Int(0),
+    list_to_json(exemplars, |exemplar| {
+        Ok(Exemplar {
+            filtered_attributes: Attributes::decode(&exemplar.filtered_attributes)?,
+            span_id: const_hex::encode(exemplar.span_id),
+            time_unix_nano: exemplar.time_unix_nano,
+            trace_id: const_hex::encode(exemplar.trace_id),
+            value: exemplar.value.as_ref().map(|value| match value {
+                exemplar::Value::AsInt(i) => Number::Int(*i),
+                exemplar::Value::AsDouble(d) if d.is_finite() => Number::Double(*d),
+                exemplar::Value::AsDouble(_) => Number::Int(0),
             }),
         })
-        .collect();
-    serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+    })
 }
 
 pub struct LogBuilders {
@@ -950,18 +866,12 @@ impl LogBuilders {
         }
     }
 
-    /// Append a log record, or skip an unusable one. Returns how many were skipped.
-    fn append_or_skip(&mut self, log: LogRef<'_>, origin: &Origin) -> u64 {
-        match self.append_log(log, origin) {
-            Ok(()) => 0,
-            Err(e) => {
-                tracing::debug!("skipping unusable log record: {e}");
-                1
-            }
-        }
-    }
-
-    fn append_log(&mut self, log: LogRef<'_>, origin: &Origin) -> Result<(), DecodeError> {
+    /// Everything that can fail comes before the first column, so a skipped record leaves no trace.
+    fn append_log(
+        &mut self,
+        log: &LogRecordLazyView<'_>,
+        origin: &Origin,
+    ) -> Result<(), DecodeError> {
         let time = i64::try_from(log.time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
                 "timestamp overflow: time_unix_nano {} exceeds i64::MAX",
@@ -982,6 +892,14 @@ impl LogBuilders {
 
         let trace_id = optional_hex_id::<16>("trace_id", log.trace_id)?;
         let span_id = optional_hex_id::<8>("span_id", log.span_id)?;
+        let attributes = Attributes::decode(&log.attributes)?;
+        let body = match log.body.get()? {
+            Some(body) if body.value.is_some() => match Value::decode(&body)? {
+                Some(Value::Str(text)) => Cow::Borrowed(text),
+                body => Cow::Owned(serde_json::to_string(&body)?),
+            },
+            _ => Cow::Borrowed(""),
+        };
 
         self.timestamp.append_value(nanos_to_micros(timestamp));
         self.observed_timestamp
@@ -998,9 +916,10 @@ impl LogBuilders {
         self.service_instance_id
             .append_option(origin.service_instance_id.as_deref());
 
-        self.severity_number.append_value(log.severity_number);
+        self.severity_number
+            .append_value(log.severity_number.to_i32());
         self.severity_text.append_value(log.severity_text);
-        self.body.append_value(&log.body);
+        self.body.append_value(body);
 
         self.resource_attributes
             .append_value(&origin.resource_attributes);
@@ -1008,8 +927,7 @@ impl LogBuilders {
         self.scope_version
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
-        self.log_attributes
-            .append_value(Attributes::new(log.attributes).to_json());
+        self.log_attributes.append_value(attributes.to_json());
 
         Ok(())
     }
@@ -1094,14 +1012,12 @@ impl GaugeBuilders {
 
     fn append(
         &mut self,
-        point: &crate::otel_proto::tonic::metrics::v1::NumberDataPoint,
+        point: &NumberDataPointLazyView<'_>,
         ctx: &MetricContext<'_>,
     ) -> Result<bool, DecodeError> {
         let val = match &point.value {
-            Some(crate::otel_proto::tonic::metrics::v1::number_data_point::Value::AsInt(i)) => {
-                *i as f64
-            }
-            Some(crate::otel_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(d)) => {
+            Some(number_data_point::Value::AsInt(i)) => *i as f64,
+            Some(number_data_point::Value::AsDouble(d)) => {
                 if d.is_nan() || d.is_infinite() {
                     return Ok(false);
                 }
@@ -1143,10 +1059,10 @@ impl GaugeBuilders {
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
-            .append_value(attrs_to_json(&point.attributes));
+            .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
         self.exemplars_json
-            .append_value(exemplars_to_json(&point.exemplars));
+            .append_value(exemplars_to_json(&point.exemplars)?);
 
         Ok(true)
     }
@@ -1226,16 +1142,14 @@ impl SumBuilders {
 
     fn append(
         &mut self,
-        point: &crate::otel_proto::tonic::metrics::v1::NumberDataPoint,
+        point: &NumberDataPointLazyView<'_>,
         ctx: &MetricContext<'_>,
         temporality: i32,
         monotonic: bool,
     ) -> Result<bool, DecodeError> {
         let val = match &point.value {
-            Some(crate::otel_proto::tonic::metrics::v1::number_data_point::Value::AsInt(i)) => {
-                *i as f64
-            }
-            Some(crate::otel_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(d)) => {
+            Some(number_data_point::Value::AsInt(i)) => *i as f64,
+            Some(number_data_point::Value::AsDouble(d)) => {
                 if d.is_nan() || d.is_infinite() {
                     return Ok(false);
                 }
@@ -1277,10 +1191,10 @@ impl SumBuilders {
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
-            .append_value(attrs_to_json(&point.attributes));
+            .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
         self.exemplars_json
-            .append_value(exemplars_to_json(&point.exemplars));
+            .append_value(exemplars_to_json(&point.exemplars)?);
         self.aggregation_temporality.append_value(temporality);
         self.is_monotonic.append_value(monotonic);
 
@@ -1372,7 +1286,7 @@ impl HistogramBuilders {
 
     fn append(
         &mut self,
-        point: &crate::otel_proto::tonic::metrics::v1::HistogramDataPoint,
+        point: &HistogramDataPointLazyView<'_>,
         ctx: &MetricContext<'_>,
         temporality: i32,
     ) -> Result<(), DecodeError> {
@@ -1413,10 +1327,10 @@ impl HistogramBuilders {
         }
 
         self.bucket_counts.append_value(
-            serde_json::to_string(&point.bucket_counts).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&point.bucket_counts[..]).unwrap_or_else(|_| "[]".into()),
         );
         self.explicit_bounds.append_value(
-            serde_json::to_string(&point.explicit_bounds).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&point.explicit_bounds[..]).unwrap_or_else(|_| "[]".into()),
         );
 
         let origin = ctx.origin;
@@ -1432,10 +1346,10 @@ impl HistogramBuilders {
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
-            .append_value(attrs_to_json(&point.attributes));
+            .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
         self.exemplars_json
-            .append_value(exemplars_to_json(&point.exemplars));
+            .append_value(exemplars_to_json(&point.exemplars)?);
         self.aggregation_temporality.append_value(temporality);
 
         Ok(())
@@ -1540,7 +1454,7 @@ impl ExpHistogramBuilders {
 
     fn append(
         &mut self,
-        point: &crate::otel_proto::tonic::metrics::v1::ExponentialHistogramDataPoint,
+        point: &ExponentialHistogramDataPointLazyView<'_>,
         ctx: &MetricContext<'_>,
         temporality: i32,
     ) -> Result<(), DecodeError> {
@@ -1584,20 +1498,20 @@ impl ExpHistogramBuilders {
         self.zero_count.append_value(point.zero_count as i64);
         self.zero_threshold.append_value(point.zero_threshold);
 
-        if let Some(pos) = &point.positive {
+        if let Some(pos) = point.positive.get()? {
             self.positive_offset.append_value(pos.offset);
             self.positive_bucket_counts.append_value(
-                serde_json::to_string(&pos.bucket_counts).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&pos.bucket_counts[..]).unwrap_or_else(|_| "[]".into()),
             );
         } else {
             self.positive_offset.append_null();
             self.positive_bucket_counts.append_value("[]");
         }
 
-        if let Some(neg) = &point.negative {
+        if let Some(neg) = point.negative.get()? {
             self.negative_offset.append_value(neg.offset);
             self.negative_bucket_counts.append_value(
-                serde_json::to_string(&neg.bucket_counts).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&neg.bucket_counts[..]).unwrap_or_else(|_| "[]".into()),
             );
         } else {
             self.negative_offset.append_null();
@@ -1617,10 +1531,10 @@ impl ExpHistogramBuilders {
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
-            .append_value(attrs_to_json(&point.attributes));
+            .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
         self.exemplars_json
-            .append_value(exemplars_to_json(&point.exemplars));
+            .append_value(exemplars_to_json(&point.exemplars)?);
         self.aggregation_temporality.append_value(temporality);
 
         Ok(())
@@ -1681,250 +1595,6 @@ pub(crate) fn table_schema(table: crate::Table) -> Option<Schema> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::otel_proto::tonic::common::v1::{AnyValue, any_value::Value};
-    use crate::otel_proto::tonic::trace::v1::span::Event;
-
-    /// A request with every span field, every kind of value, and unsorted and repeated keys.
-    fn full_request() -> Vec<u8> {
-        use crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-        use crate::otel_proto::tonic::common::v1::{ArrayValue, KeyValueList};
-        use crate::otel_proto::tonic::trace::v1::{
-            ResourceSpans, ScopeSpans, Span, Status, span::Link,
-        };
-        use prost::Message;
-
-        let any = |value| AnyValue { value: Some(value) };
-        let kv = |key: &str, value| KeyValue {
-            key: key.into(),
-            value: Some(any(value)),
-            ..Default::default()
-        };
-        let text = |s: &str| Value::StringValue(s.into());
-        let list = KeyValueList {
-            values: vec![kv("y", text("é")), kv("x", Value::IntValue(-1))],
-        };
-        let array = ArrayValue {
-            values: vec![any(text("a")), any(Value::KvlistValue(list.clone()))],
-        };
-        let attributes = vec![
-            kv("s", text("q\"\n")),
-            kv("b", Value::BoolValue(true)),
-            kv("i", Value::IntValue(300)),
-            kv("d", Value::DoubleValue(0.1)),
-            kv("nan", Value::DoubleValue(f64::NAN)),
-            kv("bytes", Value::BytesValue(vec![1, 255])),
-            kv("array", Value::ArrayValue(array)),
-            kv("map", Value::KvlistValue(list)),
-            kv("index", Value::StringValueStrindex(-2)),
-            KeyValue {
-                key: "none".into(),
-                key_strindex: 3,
-                ..Default::default()
-            },
-            kv("s", text("last")),
-        ];
-        let span = Span {
-            trace_id: vec![1; 16],
-            span_id: vec![2; 8],
-            parent_span_id: vec![3; 8],
-            trace_state: "k=v".into(),
-            name: "op".into(),
-            kind: 2,
-            start_time_unix_nano: 5_000,
-            end_time_unix_nano: 9_000,
-            dropped_attributes_count: 200,
-            events: vec![Event {
-                time_unix_nano: 6_000,
-                name: "e".into(),
-                attributes: attributes[..2].to_vec(),
-                ..Default::default()
-            }],
-            dropped_events_count: 2,
-            links: vec![Link {
-                trace_id: vec![4; 16],
-                span_id: vec![5; 8],
-                attributes: attributes[2..3].to_vec(),
-                ..Default::default()
-            }],
-            dropped_links_count: 3,
-            status: Some(Status {
-                message: "bad".into(),
-                code: 2,
-            }),
-            flags: 257,
-            attributes: attributes.clone(),
-        };
-        ExportTraceServiceRequest {
-            resource_spans: vec![ResourceSpans {
-                resource: Some(Resource {
-                    attributes: vec![kv("service.name", text("web"))],
-                    ..Default::default()
-                }),
-                scope_spans: vec![ScopeSpans {
-                    scope: Some(InstrumentationScope {
-                        name: "lib".into(),
-                        version: "1".into(),
-                        ..Default::default()
-                    }),
-                    spans: vec![span],
-                    schema_url: "u".into(),
-                }],
-                schema_url: "u".into(),
-            }],
-        }
-        .encode_to_vec()
-    }
-
-    /// Every log field, twice over: a string body and a structured one.
-    fn full_log_request() -> Vec<u8> {
-        use crate::otel_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-        use crate::otel_proto::tonic::common::v1::KeyValueList;
-        use crate::otel_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
-        use prost::Message;
-
-        let kv = |key: &str, value| KeyValue {
-            key: key.into(),
-            value: Some(AnyValue { value: Some(value) }),
-            ..Default::default()
-        };
-        let map = Value::KvlistValue(KeyValueList {
-            values: vec![kv("y", Value::BoolValue(true)), kv("x", Value::IntValue(1))],
-        });
-        let log = |body| LogRecord {
-            time_unix_nano: 7_000,
-            observed_time_unix_nano: 9_000,
-            severity_number: 9,
-            severity_text: "INFO".into(),
-            body: Some(AnyValue { value: Some(body) }),
-            attributes: vec![kv("b", map.clone()), kv("a", Value::DoubleValue(0.5))],
-            dropped_attributes_count: 1,
-            flags: 1,
-            trace_id: vec![1; 16],
-            span_id: vec![2; 8],
-            event_name: "event".into(),
-        };
-        let log_records = vec![log(Value::StringValue("é \"q\"".into())), log(map.clone())];
-        ExportLogsServiceRequest {
-            resource_logs: vec![ResourceLogs {
-                scope_logs: vec![ScopeLogs {
-                    log_records,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-        }
-        .encode_to_vec()
-    }
-
-    fn logs_in_place(bytes: &[u8]) -> Option<(RecordBatch, u64)> {
-        let (builders, rejected) = append_logs_in_place(bytes).ok()?;
-        Some((builders.finish().unwrap(), rejected))
-    }
-
-    fn logs_by_prost(bytes: &[u8]) -> Option<(RecordBatch, u64)> {
-        let (builders, rejected) = append_logs(prost::Message::decode(bytes).ok()?);
-        Some((builders.finish().unwrap(), rejected))
-    }
-
-    /// The request cut at every byte, and with every bit flipped.
-    fn damaged(request: &[u8]) -> impl Iterator<Item = Vec<u8>> {
-        let cut = (0..request.len()).map(|len| request[..len].to_vec());
-        let flipped = (0..request.len() * 8).map(|bit| {
-            let mut request = request.to_vec();
-            request[bit / 8] ^= 1 << (bit % 8);
-            request
-        });
-        cut.chain(flipped)
-    }
-
-    #[test]
-    fn a_damaged_log_request_is_never_decoded_differently_in_place() {
-        let request = full_log_request();
-        assert_eq!(logs_in_place(&request).unwrap().0.num_rows(), 2);
-        assert_eq!(logs_in_place(&request), logs_by_prost(&request));
-        let mut accepted = 0;
-        for damaged in damaged(&request) {
-            if let Some(logs) = logs_in_place(&damaged) {
-                accepted += 1;
-                assert_eq!(Some(logs), logs_by_prost(&damaged), "{damaged:?}");
-            }
-        }
-        assert!(accepted > request.len(), "{accepted}");
-    }
-
-    #[test]
-    fn exemplars_are_json_with_sorted_keys() {
-        use crate::otel_proto::tonic::metrics::v1::{Exemplar, exemplar};
-
-        let exemplar = |value| Exemplar {
-            filtered_attributes: vec![],
-            time_unix_nano: 5,
-            span_id: vec![1; 8],
-            trace_id: vec![2; 16],
-            value,
-        };
-        let json = exemplars_to_json(&[
-            exemplar(Some(exemplar::Value::AsDouble(0.5))),
-            exemplar(Some(exemplar::Value::AsInt(-1))),
-            exemplar(Some(exemplar::Value::AsDouble(f64::NAN))),
-            exemplar(None),
-        ]);
-        let expected = ["0.5", "-1", "0", "null"].map(|value| {
-            format!(
-                r#"{{"filtered_attributes":{{}},"span_id":"{}","time_unix_nano":5,"trace_id":"{}","value":{value}}}"#,
-                "01".repeat(8),
-                "02".repeat(16)
-            )
-        });
-        assert_eq!(json, format!("[{}]", expected.join(",")));
-    }
-
-    type Batches = (RecordBatch, Option<RecordBatch>);
-
-    fn in_place(bytes: &[u8]) -> Option<Batches> {
-        let builders = append_in_place(TraceBuilders::new(true), bytes).ok()?;
-        Some(builders.finish_with_values().unwrap())
-    }
-
-    fn by_prost(bytes: &[u8]) -> Option<Batches> {
-        let request = prost::Message::decode(bytes).ok()?;
-        let builders = append_request(TraceBuilders::new(true), request).ok()?;
-        Some(builders.finish_with_values().unwrap())
-    }
-
-    #[test]
-    fn a_full_request_is_decoded_in_place_as_prost_decodes_it() {
-        let request = full_request();
-        assert!(in_place(&request).is_some());
-        assert_eq!(in_place(&request), by_prost(&request));
-    }
-
-    /// Whatever decoding in place accepts, prost accepts too, with the same result.
-    #[test]
-    fn a_damaged_request_is_never_decoded_differently_in_place() {
-        let request = full_request();
-        let mut accepted = 0;
-        for damaged in damaged(&request) {
-            if let Some(batches) = in_place(&damaged) {
-                accepted += 1;
-                assert_eq!(Some(batches), by_prost(&damaged), "{damaged:?}");
-            }
-        }
-        assert!(accepted > request.len(), "{accepted}");
-    }
-
-    /// A `ResourceSpans` that names its resource twice: prost merges the two.
-    #[test]
-    fn a_request_left_to_prost_still_decodes() {
-        let request = full_request();
-        let twice = [0x0a, 4, 0x0a, 0, 0x0a, 0];
-        let merged = [&request[..], &twice].concat();
-        assert_eq!(in_place(&merged), None);
-        assert_eq!(
-            transform_traces(&merged, InputFormat::Protobuf).unwrap(),
-            transform_traces(&request, InputFormat::Protobuf).unwrap()
-        );
-    }
 
     #[test]
     fn an_id_is_stored_only_if_its_type_accepts_it() {
@@ -1950,27 +1620,6 @@ mod tests {
         assert_eq!(
             hex_id::<16>("trace_id", &[1; 8]).unwrap_err().to_string(),
             "parse error: invalid trace_id: expected 16 bytes, not all zero"
-        );
-    }
-
-    /// `serde_json` parses this number one digit off, so it must not be read back from text.
-    #[test]
-    fn event_attributes_keep_floats_exactly() {
-        let event = Event {
-            time_unix_nano: u64::MAX,
-            name: "e".into(),
-            attributes: vec![KeyValue {
-                key: "k".into(),
-                value: Some(AnyValue {
-                    value: Some(Value::DoubleValue(0.10000023841857911)),
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            events_to_json(&[event]),
-            r#"[{"attributes":{"k":0.10000023841857911},"name":"e","time_unix_nano":18446744073709551615}]"#
         );
     }
 }

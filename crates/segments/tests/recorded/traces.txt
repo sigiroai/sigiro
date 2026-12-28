@@ -1,0 +1,27 @@
+row 0
+  timestamp: 5
+  end_timestamp: 9
+  duration: 4
+  trace_id: "01010101010101010101010101010101"
+  span_id: "0202020202020202"
+  parent_span_id: "0303030303030303"
+  trace_state: "k=v"
+  service_name: "web"
+  service_namespace: null
+  service_instance_id: null
+  span_name: "op"
+  span_kind: 2
+  status_code: 2
+  status_message: "bad"
+  resource_attributes: "{\"service.name\":\"web\"}"
+  scope_name: "lib"
+  scope_version: "1"
+  scope_attributes: "{}"
+  span_attributes: "{\"array\":[\"a\",{\"x\":-1,\"y\":\"é\"}],\"b\":true,\"bytes\":\"01ff\",\"d\":0.1,\"i\":300,\"index\":-2,\"map\":{\"x\":-1,\"y\":\"é\"},\"s\":\"last\"}"
+  events_json: "[{\"attributes\":{\"b\":true,\"s\":\"q\\\"\\n\"},\"name\":\"e\",\"time_unix_nano\":6000}]"
+  links_json: "[{\"attributes\":{\"i\":300},\"span_id\":\"0505050505050505\",\"trace_id\":\"04040404040404040404040404040404\",\"trace_state\":\"\"}]"
+  dropped_attributes_count: 200
+  dropped_events_count: 2
+  dropped_links_count: 3
+  flags: 257
+  span_attribute_refs: null

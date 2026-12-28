@@ -1,13 +1,14 @@
 use arrow::array::{Array, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
 use arrow::record_batch::RecordBatch;
-use otlp033::tonic::collector::profiles::v1development::ExportProfilesServiceRequest;
-use otlp033::tonic::common::v1::{AnyValue, KeyValue, any_value};
-use otlp033::tonic::profiles::v1development::{
+use sigiro_otlp::buffa::Message;
+use sigiro_otlp::collector::profiles::v1development::ExportProfilesServiceRequest;
+use sigiro_otlp::common::v1::{AnyValue, KeyValue};
+use sigiro_otlp::oneof::any_value;
+use sigiro_otlp::profiles::v1development::{
     Function, Line, Location, Profile, ProfilesDictionary, ResourceProfiles, Sample, ScopeProfiles,
     Stack, ValueType,
 };
-use otlp033::tonic::resource::v1::Resource;
-use prost::Message;
+use sigiro_otlp::resource::v1::Resource;
 use sigiro_segments::profile_export::{
     ExportFrame, ExportProfile, ExportRequest, ExportSample, encode_profiles_request,
 };
@@ -85,10 +86,11 @@ fn otlp_request() -> Vec<u8> {
         ..Default::default()
     };
     let profile = Profile {
-        sample_type: Some(ValueType {
+        sample_type: ValueType {
             type_strindex: 1,
             unit_strindex: 2,
-        }),
+        }
+        .into(),
         samples: vec![
             Sample {
                 stack_index: 1,
@@ -110,14 +112,14 @@ fn otlp_request() -> Vec<u8> {
     };
     ExportProfilesServiceRequest {
         resource_profiles: vec![ResourceProfiles {
-            resource: Some(resource),
+            resource: resource.into(),
             scope_profiles: vec![ScopeProfiles {
                 profiles: vec![profile],
                 ..Default::default()
             }],
             ..Default::default()
         }],
-        dictionary: Some(dictionary),
+        dictionary: dictionary.into(),
     }
     .encode_to_vec()
 }
@@ -145,7 +147,7 @@ fn an_otlp_profile_becomes_one_row_per_sample_with_root_first_stacks() {
 
 #[test]
 fn a_profile_with_an_out_of_range_stack_is_rejected() {
-    let mut request = ExportProfilesServiceRequest::decode(otlp_request().as_slice()).unwrap();
+    let mut request = ExportProfilesServiceRequest::decode_from_slice(&otlp_request()).unwrap();
     request.resource_profiles[0].scope_profiles[0].profiles[0].samples[0].stack_index = 99;
     assert!(transform_otlp_profiles(&request.encode_to_vec()).is_err());
 }
@@ -154,8 +156,8 @@ fn a_profile_with_an_out_of_range_stack_is_rejected() {
 /// profiler sets none) is stored under `unknown_service`, not rejected.
 #[test]
 fn a_profile_without_a_service_name_is_stored_as_unknown_service() {
-    let mut request = ExportProfilesServiceRequest::decode(otlp_request().as_slice()).unwrap();
-    request.resource_profiles[0].resource = None;
+    let mut request = ExportProfilesServiceRequest::decode_from_slice(&otlp_request()).unwrap();
+    request.resource_profiles[0].resource = None.into();
     let batch = transform_otlp_profiles(&request.encode_to_vec()).unwrap();
     assert_eq!(
         strings(&batch, "service_name"),
@@ -166,9 +168,10 @@ fn a_profile_without_a_service_name_is_stored_as_unknown_service() {
 fn kv(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.into(),
-        value: Some(AnyValue {
+        value: AnyValue {
             value: Some(any_value::Value::StringValue(value.into())),
-        }),
+        }
+        .into(),
         ..Default::default()
     }
 }
@@ -176,7 +179,7 @@ fn kv(key: &str, value: &str) -> KeyValue {
 /// A mutex profile with a labelled, trace-linked sample whose leaf location
 /// has an inlined frame.
 fn otlp_mutex_request() -> Vec<u8> {
-    use otlp033::tonic::profiles::v1development::{KeyValueAndUnit, Link};
+    use sigiro_otlp::profiles::v1development::{KeyValueAndUnit, Link};
     let string_table = [
         "",
         "delay",
@@ -199,9 +202,10 @@ fn otlp_mutex_request() -> Vec<u8> {
     };
     let attr = |key: i32, value: &str| KeyValueAndUnit {
         key_strindex: key,
-        value: Some(AnyValue {
+        value: AnyValue {
             value: Some(any_value::Value::StringValue(value.into())),
-        }),
+        }
+        .into(),
         ..Default::default()
     };
     let dictionary = ProfilesDictionary {
@@ -239,10 +243,11 @@ fn otlp_mutex_request() -> Vec<u8> {
         ..Default::default()
     };
     let profile = Profile {
-        sample_type: Some(ValueType {
+        sample_type: ValueType {
             type_strindex: 1,
             unit_strindex: 2,
-        }),
+        }
+        .into(),
         samples: vec![Sample {
             stack_index: 1,
             attribute_indices: vec![2],
@@ -256,17 +261,18 @@ fn otlp_mutex_request() -> Vec<u8> {
     };
     ExportProfilesServiceRequest {
         resource_profiles: vec![ResourceProfiles {
-            resource: Some(Resource {
+            resource: Resource {
                 attributes: vec![kv("service.name", "checkout"), kv("env", "prod")],
                 ..Default::default()
-            }),
+            }
+            .into(),
             scope_profiles: vec![ScopeProfiles {
                 profiles: vec![profile],
                 ..Default::default()
             }],
             ..Default::default()
         }],
-        dictionary: Some(dictionary),
+        dictionary: dictionary.into(),
     }
     .encode_to_vec()
 }
@@ -346,8 +352,8 @@ fn an_exported_profile_round_trips_through_the_otlp_transform() {
         ],
     };
     let bytes = encode_profiles_request(&request);
-    let decoded = ExportProfilesServiceRequest::decode(bytes.as_slice()).unwrap();
-    let dictionary = decoded.dictionary.as_ref().unwrap();
+    let decoded = ExportProfilesServiceRequest::decode_from_slice(&bytes).unwrap();
+    let dictionary = &decoded.dictionary;
 
     assert_eq!(dictionary.location_table.len(), 1 + 5);
 

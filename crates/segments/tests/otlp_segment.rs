@@ -2,24 +2,21 @@ use std::process::Command;
 
 use arrow::array::{StringArray, TimestampMicrosecondArray};
 use bytes::Bytes;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue};
-use opentelemetry_proto::tonic::logs::v1::LogRecord;
-use opentelemetry_proto::tonic::metrics::v1::exponential_histogram_data_point::Buckets;
-use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as NumberValue;
-use opentelemetry_proto::tonic::metrics::v1::{
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use sigiro_otlp::buffa::Message;
+use sigiro_otlp::collector::metrics::v1::ExportMetricsServiceRequest;
+use sigiro_otlp::collector::trace::v1::ExportTraceServiceRequest;
+use sigiro_otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue};
+use sigiro_otlp::metrics::v1::exponential_histogram_data_point::Buckets;
+use sigiro_otlp::metrics::v1::{
     AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
     HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
 };
-use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
-use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use prost::Message;
+use sigiro_otlp::oneof::any_value::Value;
+use sigiro_otlp::oneof::number_data_point::Value as NumberValue;
+use sigiro_otlp::resource::v1::Resource;
+use sigiro_otlp::trace::v1::span::SpanKind;
+use sigiro_otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use sigiro_segments::{
     InputFormat, SegmentMetadata, Table, transform_logs, transform_metrics, transform_traces,
     write_segment,
@@ -37,15 +34,15 @@ const LOG_TIME_NS: u64 = 1_700_000_000_123_456_000;
 fn protobuf_traces_decode_to_arrow_and_parquet_segment() {
     let request = ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
-            resource: Some(resource("checkout")),
+            resource: resource("checkout").into(),
             scope_spans: vec![ScopeSpans {
-                scope: Some(scope()),
+                scope: scope().into(),
                 spans: vec![
                     Span {
                         trace_id: TRACE_ID.to_vec(),
                         span_id: SPAN_ID.to_vec(),
                         name: "POST /checkout".to_string(),
-                        kind: SpanKind::Server as i32,
+                        kind: SpanKind::Server.into(),
                         start_time_unix_nano: TRACE_START_NS + 4_000,
                         end_time_unix_nano: TRACE_END_NS + 4_000,
                         ..Default::default()
@@ -54,7 +51,7 @@ fn protobuf_traces_decode_to_arrow_and_parquet_segment() {
                         trace_id: TRACE_ID.to_vec(),
                         span_id: [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10].to_vec(),
                         name: "SELECT inventory".to_string(),
-                        kind: SpanKind::Client as i32,
+                        kind: SpanKind::Client.into(),
                         start_time_unix_nano: TRACE_START_NS,
                         end_time_unix_nano: TRACE_END_NS,
                         ..Default::default()
@@ -96,44 +93,27 @@ fn protobuf_traces_decode_to_arrow_and_parquet_segment() {
 
 #[test]
 fn json_logs_decode_to_arrow_and_parquet_segment() {
-    let request = ExportLogsServiceRequest {
-        resource_logs: vec![opentelemetry_proto::tonic::logs::v1::ResourceLogs {
-            resource: Some(resource("worker")),
-            scope_logs: vec![opentelemetry_proto::tonic::logs::v1::ScopeLogs {
-                scope: Some(scope()),
-                log_records: vec![
-                    LogRecord {
-                        time_unix_nano: LOG_TIME_NS + 6_000,
-                        observed_time_unix_nano: LOG_TIME_NS + 8_000,
-                        trace_id: TRACE_ID.to_vec(),
-                        span_id: SPAN_ID.to_vec(),
-                        event_name: "checkout.failed".to_string(),
-                        severity_number: 17,
-                        severity_text: "ERROR".to_string(),
-                        body: Some(AnyValue {
-                            value: Some(Value::StringValue("card declined".to_string())),
-                        }),
-                        ..Default::default()
-                    },
-                    LogRecord {
-                        time_unix_nano: LOG_TIME_NS,
-                        observed_time_unix_nano: LOG_TIME_NS + 2_000,
-                        trace_id: TRACE_ID.to_vec(),
-                        span_id: SPAN_ID.to_vec(),
-                        event_name: "checkout.retry".to_string(),
-                        severity_number: 9,
-                        severity_text: "INFO".to_string(),
-                        body: Some(AnyValue {
-                            value: Some(Value::StringValue("retrying".to_string())),
-                        }),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }],
-            ..Default::default()
-        }],
+    let log = |time_ns: u64, event: &str, number: i32, text: &str, body: &str| {
+        serde_json::json!({
+            "timeUnixNano": time_ns.to_string(),
+            "observedTimeUnixNano": (time_ns + 2_000).to_string(),
+            "traceId": "1032547698badcfe1032547698badcfe",
+            "spanId": "0123456789abcdef",
+            "eventName": event,
+            "severityNumber": number,
+            "severityText": text,
+            "body": { "stringValue": body },
+        })
     };
+    let request = serde_json::json!({ "resourceLogs": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": { "stringValue": "worker" } },
+        ] },
+        "scopeLogs": [{ "logRecords": [
+            log(LOG_TIME_NS + 6_000, "checkout.failed", 17, "ERROR", "card declined"),
+            log(LOG_TIME_NS, "checkout.retry", 9, "INFO", "retrying"),
+        ] }],
+    }] });
     let bytes = serde_json::to_vec(&request).unwrap();
 
     let (batch, rejected) = transform_logs(&bytes, InputFormat::Json).unwrap();
@@ -142,6 +122,8 @@ fn json_logs_decode_to_arrow_and_parquet_segment() {
     assert_string(&batch, "body", 0, "card declined");
     assert_string(&batch, "body", 1, "retrying");
     assert_string(&batch, "service_name", 0, "worker");
+    assert_string(&batch, "trace_id", 0, "1032547698badcfe1032547698badcfe");
+    assert_string(&batch, "span_id", 0, "0123456789abcdef");
 
     let segment = write_segment(Table::Logs, &batch).unwrap();
     assert_eq!(segment.metadata.table, Table::Logs);
@@ -163,29 +145,31 @@ fn json_logs_decode_to_arrow_and_parquet_segment() {
 fn protobuf_metrics_decode_into_distinct_table_segments() {
     let request = ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
-            resource: Some(resource("checkout")),
+            resource: resource("checkout").into(),
             scope_metrics: vec![ScopeMetrics {
-                scope: Some(scope()),
+                scope: scope().into(),
                 metrics: vec![
                     Metric {
                         name: "cart.items".to_string(),
-                        data: Some(Data::Gauge(Gauge {
+                        data: Gauge {
                             data_points: vec![number_point(TRACE_START_NS + 4_000, 12.0)],
-                        })),
+                        }
+                        .into(),
                         ..Default::default()
                     },
                     Metric {
                         name: "checkout.total".to_string(),
-                        data: Some(Data::Sum(Sum {
+                        data: Sum {
                             data_points: vec![number_point(TRACE_START_NS, 99.0)],
-                            aggregation_temporality: AggregationTemporality::Delta as i32,
+                            aggregation_temporality: AggregationTemporality::Delta.into(),
                             is_monotonic: true,
-                        })),
+                        }
+                        .into(),
                         ..Default::default()
                     },
                     Metric {
                         name: "request.duration".to_string(),
-                        data: Some(Data::Histogram(Histogram {
+                        data: Histogram {
                             data_points: vec![HistogramDataPoint {
                                 time_unix_nano: TRACE_START_NS + 8_000,
                                 start_time_unix_nano: TRACE_START_NS,
@@ -197,13 +181,14 @@ fn protobuf_metrics_decode_into_distinct_table_segments() {
                                 explicit_bounds: vec![20.0],
                                 ..Default::default()
                             }],
-                            aggregation_temporality: AggregationTemporality::Cumulative as i32,
-                        })),
+                            aggregation_temporality: AggregationTemporality::Cumulative.into(),
+                        }
+                        .into(),
                         ..Default::default()
                     },
                     Metric {
                         name: "payload.size".to_string(),
-                        data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                        data: ExponentialHistogram {
                             data_points: vec![ExponentialHistogramDataPoint {
                                 time_unix_nano: TRACE_START_NS + 12_000,
                                 start_time_unix_nano: TRACE_START_NS,
@@ -214,14 +199,16 @@ fn protobuf_metrics_decode_into_distinct_table_segments() {
                                 scale: 1,
                                 zero_count: 0,
                                 zero_threshold: 0.0,
-                                positive: Some(Buckets {
+                                positive: Buckets {
                                     offset: 0,
                                     bucket_counts: vec![1, 2],
-                                }),
+                                }
+                                .into(),
                                 ..Default::default()
                             }],
-                            aggregation_temporality: AggregationTemporality::Delta as i32,
-                        })),
+                            aggregation_temporality: AggregationTemporality::Delta.into(),
+                        }
+                        .into(),
                         ..Default::default()
                     },
                 ],
@@ -271,15 +258,15 @@ fn duckdb_reads_written_trace_segment() {
 
     let request = ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
-            resource: Some(resource("checkout")),
+            resource: resource("checkout").into(),
             scope_spans: vec![ScopeSpans {
-                scope: Some(scope()),
+                scope: scope().into(),
                 spans: vec![
                     Span {
                         trace_id: TRACE_ID.to_vec(),
                         span_id: SPAN_ID.to_vec(),
                         name: "POST /checkout".to_string(),
-                        kind: SpanKind::Server as i32,
+                        kind: SpanKind::Server.into(),
                         start_time_unix_nano: TRACE_START_NS,
                         end_time_unix_nano: TRACE_END_NS,
                         ..Default::default()
@@ -289,7 +276,7 @@ fn duckdb_reads_written_trace_segment() {
                         span_id: [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10].to_vec(),
                         parent_span_id: SPAN_ID.to_vec(),
                         name: "SELECT inventory".to_string(),
-                        kind: SpanKind::Client as i32,
+                        kind: SpanKind::Client.into(),
                         start_time_unix_nano: TRACE_START_NS + 3_000,
                         end_time_unix_nano: TRACE_END_NS + 5_000,
                         ..Default::default()
@@ -340,9 +327,10 @@ fn resource(service_name: &str) -> Resource {
     Resource {
         attributes: vec![KeyValue {
             key: "service.name".to_string(),
-            value: Some(AnyValue {
+            value: AnyValue {
                 value: Some(Value::StringValue(service_name.to_string())),
-            }),
+            }
+            .into(),
             ..Default::default()
         }],
         ..Default::default()

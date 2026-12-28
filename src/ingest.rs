@@ -9,28 +9,18 @@ use axum::{
     routing::post,
 };
 use headers::HeaderMapExt;
-use opentelemetry_proto::tonic::collector::{
-    logs::v1::{
-        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
-        logs_service_server::{LogsService, LogsServiceServer},
-    },
-    metrics::v1::{
-        ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
-        metrics_service_server::{MetricsService, MetricsServiceServer},
-    },
-    profiles::v1development::{
-        ExportProfilesPartialSuccess, ExportProfilesServiceRequest, ExportProfilesServiceResponse,
-        profiles_service_server::{ProfilesService, ProfilesServiceServer},
-    },
-    trace::v1::{
-        ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
-        trace_service_server::{TraceService, TraceServiceServer},
-    },
+use sigiro_otlp::buffa::Message;
+use sigiro_otlp::buffa::bytes::{Buf, BufMut};
+use sigiro_otlp::collector::{
+    logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceResponse},
+    metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceResponse},
+    profiles::v1development::{ExportProfilesPartialSuccess, ExportProfilesServiceResponse},
+    trace::v1::{ExportTracePartialSuccess, ExportTraceServiceResponse},
 };
-use prost::Message;
 use sigiro_segments::{InputFormat, MetricBatches, SplitTraces};
 use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use tonic::Status;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 use tracing_attributes::instrument;
 
@@ -42,14 +32,55 @@ fn status_internal(msg: impl std::fmt::Display) -> Status {
     Status::internal(msg.to_string())
 }
 
+/// The four OTLP collector services over gRPC.
+#[derive(Clone)]
 pub struct OtlpGrpcService {
     router: Arc<MsgRouter>,
     auth_mode: crate::auth::AuthMode,
     /// `SIGIRO_MAX_INGEST_BODY_BYTES` — resolved once at construction (see
-    /// `crate::config::max_ingest_body_bytes`) and applied to every gRPC
-    /// service via `max_decoding_message_size` below, matching the cap the
-    /// OTLP HTTP router applies via `DefaultBodyLimit` (`otlp_http_router`).
+    /// `crate::config::max_ingest_body_bytes`) and applied to every message,
+    /// matching the cap the OTLP HTTP router applies via `DefaultBodyLimit`
+    /// (`otlp_http_router`).
     max_body_bytes: usize,
+}
+
+/// Hands gRPC messages over as the bytes they arrived in. The transforms read
+/// them in place, so decoding them here first would only be thrown away.
+#[derive(Clone, Copy, Default)]
+struct RawCodec;
+
+impl Codec for RawCodec {
+    type Encode = Bytes;
+    type Decode = Bytes;
+    type Encoder = Self;
+    type Decoder = Self;
+
+    fn encoder(&mut self) -> Self {
+        Self
+    }
+
+    fn decoder(&mut self) -> Self {
+        Self
+    }
+}
+
+impl Encoder for RawCodec {
+    type Item = Bytes;
+    type Error = Status;
+
+    fn encode(&mut self, message: Bytes, out: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        out.put(message);
+        Ok(())
+    }
+}
+
+impl Decoder for RawCodec {
+    type Item = Bytes;
+    type Error = Status;
+
+    fn decode(&mut self, message: &mut DecodeBuf<'_>) -> Result<Option<Bytes>, Status> {
+        Ok(Some(message.copy_to_bytes(message.remaining())))
+    }
 }
 
 impl OtlpGrpcService {
@@ -65,6 +96,65 @@ impl OtlpGrpcService {
         }
     }
 
+    /// Each collector service has one method, `Export`.
+    pub(crate) fn into_routes(self) -> tonic::service::Routes {
+        const COLLECTOR: &str = "/opentelemetry.proto.collector";
+        Router::new()
+            .route(
+                &format!("{COLLECTOR}.trace.v1.TraceService/Export"),
+                post(|State(service): State<Self>, request| {
+                    service.unary(request, Self::export_traces)
+                }),
+            )
+            .route(
+                &format!("{COLLECTOR}.logs.v1.LogsService/Export"),
+                post(|State(service): State<Self>, request| {
+                    service.unary(request, Self::export_logs)
+                }),
+            )
+            .route(
+                &format!("{COLLECTOR}.metrics.v1.MetricsService/Export"),
+                post(|State(service): State<Self>, request| {
+                    service.unary(request, Self::export_metrics)
+                }),
+            )
+            .route(
+                &format!("{COLLECTOR}.profiles.v1development.ProfilesService/Export"),
+                post(|State(service): State<Self>, request| {
+                    service.unary(request, Self::export_profiles)
+                }),
+            )
+            .fallback(async || Status::unimplemented("").into_http::<axum::body::Body>())
+            .with_state(self)
+            .into()
+    }
+
+    /// Authenticate one call, run `export` on its message and encode the answer.
+    async fn unary<F, R>(
+        self,
+        request: axum::extract::Request,
+        export: impl Fn(Self, String, Bytes) -> F + Clone + Send + 'static,
+    ) -> axum::http::Response<tonic::body::Body>
+    where
+        F: Future<Output = Result<R, Status>> + Send + 'static,
+        R: Message,
+    {
+        let max_body_bytes = self.max_body_bytes;
+        let call = tower::service_fn(move |request: tonic::Request<Bytes>| {
+            let (service, export) = (self.clone(), export.clone());
+            async move {
+                let project_id =
+                    extract_project_id_grpc(&service.auth_mode, request.metadata()).await?;
+                let response = export(service, project_id, request.into_inner()).await?;
+                Ok(tonic::Response::new(Bytes::from(response.encode_to_vec())))
+            }
+        });
+        tonic::server::Grpc::new(RawCodec)
+            .max_decoding_message_size(max_body_bytes)
+            .unary(call, request)
+            .await
+    }
+
     /// Route a batch to the inserter.
     #[instrument(skip_all, fields(project_id))]
     async fn route_batch(&self, msg: IngestMsg, request: RequestKey) -> Result<(), Status> {
@@ -76,29 +166,137 @@ impl OtlpGrpcService {
         Ok(())
     }
 
-    fn clone_inner(&self) -> Self {
-        Self {
-            router: Arc::clone(&self.router),
-            auth_mode: self.auth_mode.clone(),
-            max_body_bytes: self.max_body_bytes,
+    #[instrument(skip_all, fields(project_id))]
+    async fn export_traces(
+        self,
+        project_id: String,
+        bytes: Bytes,
+    ) -> Result<ExportTraceServiceResponse, Status> {
+        let request_key = RequestKey::of("traces", &bytes);
+        let SplitTraces {
+            spans: batch,
+            values,
+            clamped_spans,
+        } = transform_traces(self.router.workloads(), bytes, InputFormat::Protobuf).await?;
+        warn_clamped_spans(&project_id, clamped_spans);
+        if batch.num_rows() == 0 {
+            tracing::warn!(project_id, "export traces: empty batch after transform");
+            return Ok(ExportTraceServiceResponse {
+                partial_success: ExportTracePartialSuccess {
+                    rejected_spans: 1,
+                    error_message: "empty batch after transform".to_string(),
+                }
+                .into(),
+            });
         }
+        self.route_batch(
+            IngestMsg::Traces {
+                project_id,
+                batch,
+                values,
+            },
+            request_key,
+        )
+        .await?;
+        Ok(ExportTraceServiceResponse {
+            partial_success: clamped_spans_warning(clamped_spans).into(),
+        })
     }
 
-    pub(crate) fn trace_service(&self) -> TraceServiceServer<Self> {
-        TraceServiceServer::new(self.clone_inner()).max_decoding_message_size(self.max_body_bytes)
+    #[instrument(skip_all, fields(project_id))]
+    async fn export_logs(
+        self,
+        project_id: String,
+        bytes: Bytes,
+    ) -> Result<ExportLogsServiceResponse, Status> {
+        let request_key = RequestKey::of("logs", &bytes);
+        let (batch, rejected) =
+            transform_logs(self.router.workloads(), bytes, InputFormat::Protobuf).await?;
+        if batch.num_rows() == 0 {
+            tracing::warn!(
+                project_id,
+                rejected,
+                "export logs: empty batch after transform"
+            );
+            return Ok(ExportLogsServiceResponse {
+                partial_success: ExportLogsPartialSuccess {
+                    rejected_log_records: rejected.max(1) as i64,
+                    error_message: "no usable log records after transform".to_string(),
+                }
+                .into(),
+            });
+        }
+        if rejected > 0 {
+            tracing::warn!(
+                project_id,
+                rejected,
+                "export logs: skipped unusable records"
+            );
+        }
+        self.route_batch(IngestMsg::Logs { project_id, batch }, request_key)
+            .await?;
+        let partial_success = (rejected > 0).then(|| ExportLogsPartialSuccess {
+            rejected_log_records: rejected as i64,
+            error_message:
+                "some log records had an invalid trace_id, span_id or timestamp and were skipped"
+                    .to_string(),
+        });
+        Ok(ExportLogsServiceResponse {
+            partial_success: partial_success.into(),
+        })
     }
 
-    pub(crate) fn logs_service(&self) -> LogsServiceServer<Self> {
-        LogsServiceServer::new(self.clone_inner()).max_decoding_message_size(self.max_body_bytes)
+    #[instrument(skip_all, fields(project_id))]
+    async fn export_metrics(
+        self,
+        project_id: String,
+        bytes: Bytes,
+    ) -> Result<ExportMetricsServiceResponse, Status> {
+        let request_key = RequestKey::of("metrics", &bytes);
+        let batches =
+            transform_metrics(self.router.workloads(), bytes, InputFormat::Protobuf).await?;
+        let partial_success = metric_partial_success(&project_id, &batches.skipped);
+        if metric_batches_have_data(&batches) {
+            self.route_batch(
+                IngestMsg::Metrics {
+                    project_id,
+                    batches,
+                },
+                request_key,
+            )
+            .await?;
+        }
+        Ok(ExportMetricsServiceResponse {
+            partial_success: partial_success.into(),
+        })
     }
 
-    pub(crate) fn metrics_service(&self) -> MetricsServiceServer<Self> {
-        MetricsServiceServer::new(self.clone_inner()).max_decoding_message_size(self.max_body_bytes)
-    }
-
-    pub(crate) fn profiles_service(&self) -> ProfilesServiceServer<Self> {
-        ProfilesServiceServer::new(self.clone_inner())
-            .max_decoding_message_size(self.max_body_bytes)
+    #[instrument(skip_all, fields(project_id))]
+    async fn export_profiles(
+        self,
+        project_id: String,
+        bytes: Bytes,
+    ) -> Result<ExportProfilesServiceResponse, Status> {
+        let request_key = RequestKey::of("profiles", &bytes);
+        let batch = spawn_transform(self.router.workloads(), "transform profiles", move || {
+            sigiro_segments::transform_otlp_profiles(&bytes).map_err(decode_status)
+        })
+        .await?;
+        if batch.num_rows() == 0 {
+            tracing::warn!(project_id, "export profiles: empty batch after transform");
+            return Ok(ExportProfilesServiceResponse {
+                partial_success: ExportProfilesPartialSuccess {
+                    rejected_profiles: 1,
+                    error_message: "empty batch after transform".to_string(),
+                }
+                .into(),
+            });
+        }
+        self.route_batch(IngestMsg::Profiles { project_id, batch }, request_key)
+            .await?;
+        Ok(ExportProfilesServiceResponse {
+            partial_success: None.into(),
+        })
     }
 }
 
@@ -277,151 +475,6 @@ async fn transform_metrics(
             .map_err(|error| Status::invalid_argument(error.to_string()))
     })
     .await
-}
-
-#[tonic::async_trait]
-impl TraceService for OtlpGrpcService {
-    #[instrument(skip_all, fields(project_id))]
-    async fn export(
-        &self,
-        request: Request<ExportTraceServiceRequest>,
-    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let project_id = extract_project_id_grpc(&self.auth_mode, request.metadata()).await?;
-
-        let bytes = Bytes::from(request.into_inner().encode_to_vec());
-        let request_key = RequestKey::of("traces", &bytes);
-        let SplitTraces {
-            spans: batch,
-            values,
-            clamped_spans,
-        } = transform_traces(self.router.workloads(), bytes, InputFormat::Protobuf).await?;
-        warn_clamped_spans(&project_id, clamped_spans);
-        if batch.num_rows() == 0 {
-            tracing::warn!(project_id, "export traces: empty batch after transform");
-            return Ok(Response::new(ExportTraceServiceResponse {
-                partial_success: Some(ExportTracePartialSuccess {
-                    rejected_spans: 1,
-                    error_message: "empty batch after transform".to_string(),
-                }),
-            }));
-        }
-        self.route_batch(
-            IngestMsg::Traces {
-                project_id,
-                batch,
-                values,
-            },
-            request_key,
-        )
-        .await?;
-        Ok(Response::new(ExportTraceServiceResponse {
-            partial_success: clamped_spans_warning(clamped_spans),
-        }))
-    }
-}
-
-#[tonic::async_trait]
-impl LogsService for OtlpGrpcService {
-    #[instrument(skip_all, fields(project_id))]
-    async fn export(
-        &self,
-        request: Request<ExportLogsServiceRequest>,
-    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let project_id = extract_project_id_grpc(&self.auth_mode, request.metadata()).await?;
-        let bytes = Bytes::from(request.into_inner().encode_to_vec());
-        let request_key = RequestKey::of("logs", &bytes);
-        let (batch, rejected) =
-            transform_logs(self.router.workloads(), bytes, InputFormat::Protobuf).await?;
-        if batch.num_rows() == 0 {
-            tracing::warn!(
-                project_id,
-                rejected,
-                "export logs: empty batch after transform"
-            );
-            return Ok(Response::new(ExportLogsServiceResponse {
-                partial_success: Some(ExportLogsPartialSuccess {
-                    rejected_log_records: rejected.max(1) as i64,
-                    error_message: "no usable log records after transform".to_string(),
-                }),
-            }));
-        }
-        if rejected > 0 {
-            tracing::warn!(
-                project_id,
-                rejected,
-                "export logs: skipped unusable records"
-            );
-        }
-        self.route_batch(IngestMsg::Logs { project_id, batch }, request_key)
-            .await?;
-        let partial_success = (rejected > 0).then(|| ExportLogsPartialSuccess {
-            rejected_log_records: rejected as i64,
-            error_message:
-                "some log records had an invalid trace_id, span_id or timestamp and were skipped"
-                    .to_string(),
-        });
-        Ok(Response::new(ExportLogsServiceResponse { partial_success }))
-    }
-}
-
-#[tonic::async_trait]
-impl MetricsService for OtlpGrpcService {
-    #[instrument(skip_all, fields(project_id))]
-    async fn export(
-        &self,
-        request: Request<ExportMetricsServiceRequest>,
-    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        let project_id = extract_project_id_grpc(&self.auth_mode, request.metadata()).await?;
-        let bytes = Bytes::from(request.into_inner().encode_to_vec());
-        let request_key = RequestKey::of("metrics", &bytes);
-        let batches =
-            transform_metrics(self.router.workloads(), bytes, InputFormat::Protobuf).await?;
-        let partial_success = metric_partial_success(&project_id, &batches.skipped);
-        if metric_batches_have_data(&batches) {
-            self.route_batch(
-                IngestMsg::Metrics {
-                    project_id,
-                    batches,
-                },
-                request_key,
-            )
-            .await?;
-        }
-        Ok(Response::new(ExportMetricsServiceResponse {
-            partial_success,
-        }))
-    }
-}
-
-#[tonic::async_trait]
-impl ProfilesService for OtlpGrpcService {
-    #[instrument(skip_all, fields(project_id))]
-    async fn export(
-        &self,
-        request: Request<ExportProfilesServiceRequest>,
-    ) -> Result<Response<ExportProfilesServiceResponse>, Status> {
-        let project_id = extract_project_id_grpc(&self.auth_mode, request.metadata()).await?;
-        let bytes = request.into_inner().encode_to_vec();
-        let request_key = RequestKey::of("profiles", &bytes);
-        let batch = spawn_transform(self.router.workloads(), "transform profiles", move || {
-            sigiro_segments::transform_otlp_profiles(&bytes).map_err(decode_status)
-        })
-        .await?;
-        if batch.num_rows() == 0 {
-            tracing::warn!(project_id, "export profiles: empty batch after transform");
-            return Ok(Response::new(ExportProfilesServiceResponse {
-                partial_success: Some(ExportProfilesPartialSuccess {
-                    rejected_profiles: 1,
-                    error_message: "empty batch after transform".to_string(),
-                }),
-            }));
-        }
-        self.route_batch(IngestMsg::Profiles { project_id, batch }, request_key)
-            .await?;
-        Ok(Response::new(ExportProfilesServiceResponse {
-            partial_success: None,
-        }))
-    }
 }
 
 pub(crate) struct OtlpHttpState {
@@ -652,10 +705,12 @@ fn metrics_http_response(
     status: StatusCode,
     partial_success: Option<ExportMetricsPartialSuccess>,
 ) -> AxumResponse {
-    let response = ExportMetricsServiceResponse { partial_success };
+    let response = ExportMetricsServiceResponse {
+        partial_success: partial_success.into(),
+    };
     let (content_type, body) = match format {
         InputFormat::Json => {
-            let body = match &response.partial_success {
+            let body = match response.partial_success.as_option() {
                 Some(partial) => serde_json::to_vec(&serde_json::json!({
                     "partialSuccess": {
                         "rejectedDataPoints": partial.rejected_data_points.to_string(),
@@ -690,10 +745,9 @@ fn metrics_http_error_response(
         ),
         InputFormat::Protobuf => (
             "application/x-protobuf",
-            tonic_types::pb::Status {
+            sigiro_otlp::rpc::Status {
                 code,
                 message: message.to_string(),
-                details: Vec::new(),
             }
             .encode_to_vec(),
         ),
@@ -1039,7 +1093,7 @@ mod ingest_auth_reason_tests {
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
             .await
             .unwrap();
-        let status = tonic_types::pb::Status::decode(bytes).unwrap();
+        let status = sigiro_otlp::rpc::Status::decode_from_slice(&bytes).unwrap();
         assert_eq!(status.code, tonic::Code::Unauthenticated as i32);
         assert!(status.message.contains("revoked"));
     }

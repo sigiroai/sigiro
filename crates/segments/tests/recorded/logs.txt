@@ -1,0 +1,34 @@
+row 0
+  timestamp: 7
+  observed_timestamp: 9
+  trace_id: "01010101010101010101010101010101"
+  span_id: "0202020202020202"
+  event_name: "event"
+  service_name: "unknown_service"
+  service_namespace: null
+  service_instance_id: null
+  severity_number: 9
+  severity_text: "INFO"
+  body: "é \"q\""
+  resource_attributes: "{}"
+  scope_name: null
+  scope_version: null
+  scope_attributes: "{}"
+  log_attributes: "{\"a\":0.5,\"b\":{\"x\":1,\"y\":true}}"
+row 1
+  timestamp: 7
+  observed_timestamp: 9
+  trace_id: "01010101010101010101010101010101"
+  span_id: "0202020202020202"
+  event_name: "event"
+  service_name: "unknown_service"
+  service_namespace: null
+  service_instance_id: null
+  severity_number: 9
+  severity_text: "INFO"
+  body: "{\"x\":1,\"y\":true}"
+  resource_attributes: "{}"
+  scope_name: null
+  scope_version: null
+  scope_attributes: "{}"
+  log_attributes: "{\"a\":0.5,\"b\":{\"x\":1,\"y\":true}}"

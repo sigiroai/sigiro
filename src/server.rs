@@ -733,10 +733,7 @@ pub async fn run_servers(
         let svc = OtlpGrpcService::new(grpc_router, grpc_auth_mode, max_ingest_body_bytes);
         tracing::info!("gRPC listening on {addr}");
         let result = grpc_server
-            .add_service(svc.trace_service())
-            .add_service(svc.logs_service())
-            .add_service(svc.metrics_service())
-            .add_service(svc.profiles_service())
+            .add_routes(svc.into_routes())
             .serve_with_shutdown(addr, async move {
                 if grpc_shutdown_rx.await.is_err() {
                     tracing::debug!("gRPC shutdown sender dropped");

@@ -1,0 +1,12 @@
+row 0
+  profile_id: ""
+  trace_id: "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+  span_id: "0b0b0b0b0b0b0b0b"
+  service_name: "checkout"
+  timestamp: 1700000000000000
+  profile_type: "mutex_duration"
+  stack_trace: "main" "lock" "inlined"
+  value: 42
+  unit: "nanoseconds"
+  resource_attributes: "{\"env\":\"prod\",\"service.name\":\"checkout\"}"
+  labels: "{\"endpoint\":\"/slow\"}"

@@ -23,7 +23,7 @@ use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use crate::attributes::{Attributes, ValueRef};
+use crate::attributes::{Attributes, Value};
 
 /// Values whose JSON encoding is at least this many bytes are stored apart.
 pub const LARGE_VALUE_BYTES: usize = 1024;
@@ -50,14 +50,12 @@ pub fn span_values_schema() -> Schema {
 }
 
 /// The value's JSON encoding if it is at least [`LARGE_VALUE_BYTES`] long.
-fn large_json(value: &ValueRef<'_>) -> Option<String> {
+fn large_json(value: &Value<'_>) -> Option<String> {
     /// The most bytes JSON needs for one byte of text, as in `\u001f`.
     const LONGEST_ESCAPE: usize = 6;
     let json = match value {
-        ValueRef::Str(s) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => json_text(s),
-        ValueRef::Nested(_) | ValueRef::Owned(_) | ValueRef::Bytes(_) => {
-            serde_json::to_string(value).ok()?
-        }
+        Value::Str(s) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => json_text(s),
+        Value::Array(_) | Value::Map(_) | Value::Bytes(_) => serde_json::to_string(value).ok()?,
         _ => return None,
     };
     (json.len() >= LARGE_VALUE_BYTES).then_some(json)
@@ -128,7 +126,7 @@ impl SpanValueBuilders {
     /// is large, the `{"key": "<hash>"}` refs object.
     pub(crate) fn split(
         &mut self,
-        mut attrs: Vec<(&str, ValueRef<'_>)>,
+        mut attrs: Vec<(&str, Value<'_>)>,
         timestamp_us: i64,
     ) -> Result<(String, Option<String>), serde_json::Error> {
         let mut refs = Map::new();
@@ -184,8 +182,8 @@ pub fn merge_span_values<'a>(
 mod tests {
     use super::*;
 
-    fn kv<'a>(key: &'a str, value: &'a str) -> (&'a str, ValueRef<'a>) {
-        (key, ValueRef::Str(value))
+    fn kv<'a>(key: &'a str, value: &'a str) -> (&'a str, Value<'a>) {
+        (key, Value::Str(value))
     }
 
     #[test]

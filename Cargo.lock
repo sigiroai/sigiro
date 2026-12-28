@@ -701,7 +701,7 @@ checksum = "93833e97ac7c46ba97045afcf247238c27057538fcf2f06344662ddd5f567be6"
 dependencies = [
  "darling",
  "ident_case",
- "prettyplease",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -767,6 +767,63 @@ dependencies = [
  "memchr",
  "regex-automata",
  "serde_core",
+]
+
+[[package]]
+name = "buffa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b51dccc1a176916a7ae01ba0269c4684ea6c70bc741225d5d83f59f4452ac55e"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
+ "itoa",
+ "once_cell",
+ "rustversion",
+ "serde",
+ "serde_json",
+ "smoothutf8",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "buffa-build"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ee668e14405a2af57f1a747a18dfc8a448111f9d0cacb8307d5327754a80407"
+dependencies = [
+ "buffa",
+ "buffa-codegen",
+ "tempfile",
+]
+
+[[package]]
+name = "buffa-codegen"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbf49a0bde36636e01cd1e65991246f26d3a71c2f9d6bf0e362fa806357dd694"
+dependencies = [
+ "buffa",
+ "buffa-descriptor",
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "buffa-descriptor"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4d81ab0de5ce04602e8e11e965a7ad8b1cfc7a59047ef2016b7fe4835931bc"
+dependencies = [
+ "buffa",
+ "rustversion",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1949,6 +2006,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "foldhash 0.1.5",
+ "serde",
 ]
 
 [[package]]
@@ -3033,7 +3091,7 @@ dependencies = [
  "httpdate",
  "opentelemetry",
  "opentelemetry-http",
- "opentelemetry-proto 0.33.1",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
  "reqwest 0.13.5",
@@ -3042,31 +3100,13 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry-proto"
-version = "0.33.0"
-source = "git+https://github.com/Arnav12114/opentelemetry-rust.git?rev=7b70ecc68e68a1e0ea5c343caf8e37c68adaa356#7b70ecc68e68a1e0ea5c343caf8e37c68adaa356"
-dependencies = [
- "base64 0.22.1",
- "const-hex",
- "opentelemetry",
- "opentelemetry_sdk",
- "prost",
- "serde",
-]
-
-[[package]]
-name = "opentelemetry-proto"
 version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
 dependencies = [
- "base64 0.22.1",
- "const-hex",
  "opentelemetry",
  "opentelemetry_sdk",
  "prost",
- "serde",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -3382,6 +3422,16 @@ dependencies = [
 
 [[package]]
 name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prettyplease"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
@@ -3458,15 +3508,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "prost-types"
-version = "0.14.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f94967dc7688f3054c7fac87473ffae4cc4c3904800e2d9f5b857246d8963b0a"
-dependencies = [
- "prost",
 ]
 
 [[package]]
@@ -4481,14 +4522,12 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
- "opentelemetry-proto 0.33.1",
  "opentelemetry_sdk",
  "otel-semconv-registry",
  "otelprofile",
  "parking_lot 0.13.0",
  "prefixed-api-key",
  "proptest",
- "prost",
  "regex",
  "reqwest 0.13.5",
  "rmcp",
@@ -4504,6 +4543,7 @@ dependencies = [
  "sha2 0.11.1",
  "shlex",
  "sigiro-core",
+ "sigiro-otlp",
  "sigiro-segments",
  "strsim",
  "tempfile",
@@ -4516,7 +4556,7 @@ dependencies = [
  "tokio-metrics",
  "tokio-util",
  "tonic",
- "tonic-types",
+ "tower",
  "tower-http 0.7.1",
  "tower_governor",
  "tracing",
@@ -4546,6 +4586,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sigiro-otlp"
+version = "0.1.0"
+dependencies = [
+ "buffa",
+ "buffa-build",
+ "serde",
+]
+
+[[package]]
 name = "sigiro-segments"
 version = "0.1.0"
 dependencies = [
@@ -4554,14 +4603,11 @@ dependencies = [
  "bytes",
  "const-hex",
  "nutype",
- "opentelemetry-proto 0.33.0",
- "opentelemetry-proto 0.33.1",
  "parquet",
- "prost",
  "serde",
  "serde_json",
- "simdutf8",
  "sha2 0.11.1",
+ "sigiro-otlp",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -4632,6 +4678,15 @@ name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+
+[[package]]
+name = "smoothutf8"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b4ec95892483d6d94284caccfddb9b77111a4dcac33ed25d624248def0fa5f1"
+dependencies = [
+ "simdutf8",
+]
 
 [[package]]
 name = "snafu"
@@ -5126,28 +5181,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "tonic-prost"
-version = "0.14.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
-dependencies = [
- "bytes",
- "prost",
- "tonic",
-]
-
-[[package]]
-name = "tonic-types"
-version = "0.14.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccbb6c31deb8e99dcdf87df19c5289b7838a600da74a8224baa671e52fe7c5ad"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
 ]
 
 [[package]]

@@ -38,16 +38,16 @@
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use duckdb::Connection;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
-use opentelemetry_proto::tonic::metrics::v1::{
+use sigiro_otlp::buffa::Message;
+use sigiro_otlp::collector::logs::v1::ExportLogsServiceRequest;
+use sigiro_otlp::collector::metrics::v1::ExportMetricsServiceRequest;
+use sigiro_otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue};
+use sigiro_otlp::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
+use sigiro_otlp::metrics::v1::{
     AggregationTemporality, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
-    metric, number_data_point,
 };
-use opentelemetry_proto::tonic::resource::v1::Resource;
-use prost::Message;
+use sigiro_otlp::oneof::{any_value, number_data_point};
+use sigiro_otlp::resource::v1::Resource;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,9 +186,9 @@ impl Sampler {
             metrics_export(&self.resource, metrics),
             logs.map(|records| ExportLogsServiceRequest {
                 resource_logs: vec![ResourceLogs {
-                    resource: Some(self.resource.clone()),
+                    resource: self.resource.clone().into(),
                     scope_logs: vec![ScopeLogs {
-                        scope: Some(scope()),
+                        scope: scope().into(),
                         log_records: records,
                         ..Default::default()
                     }],
@@ -871,14 +871,15 @@ impl Change<'_> {
         LogRecord {
             time_unix_nano: now,
             observed_time_unix_nano: now,
-            severity_number: SeverityNumber::Info as i32,
+            severity_number: SeverityNumber::Info.into(),
             severity_text: "INFO".into(),
-            body: Some(AnyValue {
+            body: AnyValue {
                 value: Some(any_value::Value::StringValue(format!(
                     "{} {} in {domain}",
                     self.label, self.kind
                 ))),
-            }),
+            }
+            .into(),
             attributes,
             event_name: "sigiro.launchd.job.change".into(),
             ..Default::default()
@@ -1045,9 +1046,9 @@ fn scope() -> InstrumentationScope {
 fn metrics_export(resource: &Resource, metrics: Vec<Metric>) -> ExportMetricsServiceRequest {
     ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
-            resource: Some(resource.clone()),
+            resource: resource.clone().into(),
             scope_metrics: vec![ScopeMetrics {
-                scope: Some(scope()),
+                scope: scope().into(),
                 metrics,
                 ..Default::default()
             }],
@@ -1060,7 +1061,7 @@ fn gauge(name: &str, unit: &str, data_points: Vec<NumberDataPoint>) -> Metric {
     Metric {
         name: name.into(),
         unit: unit.into(),
-        data: Some(metric::Data::Gauge(Gauge { data_points })),
+        data: Gauge { data_points }.into(),
         ..Default::default()
     }
 }
@@ -1069,11 +1070,12 @@ fn sum(name: &str, unit: &str, data_points: Vec<NumberDataPoint>, is_monotonic: 
     Metric {
         name: name.into(),
         unit: unit.into(),
-        data: Some(metric::Data::Sum(Sum {
+        data: Sum {
             data_points,
-            aggregation_temporality: AggregationTemporality::Cumulative as i32,
+            aggregation_temporality: AggregationTemporality::Cumulative.into(),
             is_monotonic,
-        })),
+        }
+        .into(),
         ..Default::default()
     }
 }
@@ -1131,9 +1133,10 @@ fn strings(pairs: &[(&str, &str)]) -> Vec<KeyValue> {
 fn string(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.into(),
-        value: Some(AnyValue {
+        value: AnyValue {
             value: Some(any_value::Value::StringValue(value.into())),
-        }),
+        }
+        .into(),
         ..Default::default()
     }
 }
@@ -1141,9 +1144,10 @@ fn string(key: &str, value: &str) -> KeyValue {
 fn integer(key: &str, value: i64) -> KeyValue {
     KeyValue {
         key: key.into(),
-        value: Some(AnyValue {
+        value: AnyValue {
             value: Some(any_value::Value::IntValue(value)),
-        }),
+        }
+        .into(),
         ..Default::default()
     }
 }
@@ -1162,6 +1166,7 @@ fn unix_nanos(time: SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sigiro_otlp::oneof::metric;
     use sigiro_segments::InputFormat;
 
     fn job(pid: u32) -> Job {
@@ -1333,7 +1338,7 @@ mod tests {
                 .find("attribute", &kv.key)
                 .unwrap_or_else(|| panic!("attribute {} is not in the conventions", kv.key));
             assert_eq!(entry.deprecated, None, "attribute {} is deprecated", kv.key);
-            let kind = match kv.value.as_ref().and_then(|value| value.value.as_ref()) {
+            let kind = match &kv.value.value {
                 Some(any_value::Value::StringValue(_)) => "string",
                 Some(any_value::Value::IntValue(_)) => "int",
                 other => panic!("attribute {} has value {other:?}", kv.key),
@@ -1514,9 +1519,9 @@ mod tests {
         );
         let request = ExportLogsServiceRequest {
             resource_logs: vec![ResourceLogs {
-                resource: Some(host_resource()),
+                resource: host_resource().into(),
                 scope_logs: vec![ScopeLogs {
-                    scope: Some(scope()),
+                    scope: scope().into(),
                     log_records: vec![record],
                     ..Default::default()
                 }],
