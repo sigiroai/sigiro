@@ -82,7 +82,7 @@ impl<'a> Fields<'a> {
 }
 
 pub(crate) fn text(bytes: &[u8]) -> Result<&str, Refused> {
-    std::str::from_utf8(bytes).map_err(|_| Refused)
+    simdutf8::basic::from_utf8(bytes).map_err(|_| Refused)
 }
 
 #[cfg(test)]
