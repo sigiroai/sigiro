@@ -1,0 +1,856 @@
+/// OTLP trace ingest: a protobuf request in, the columns of `sigiro_spans` and
+/// `sigiro_span_values` out, laid out as Arrow arrays.
+///
+/// Borrow from the request, write JSON straight into one reused buffer, and encode each resource
+/// and scope once instead of once per span. `../bench/rust/src/fast.rs` is the same design in Rust;
+/// keep the two alike, or the comparison means nothing.
+namespace sigiro.ingest
+
+priv const LARGE_VALUE_BYTES: u64 = 1024
+priv const DAY_US: i64 = 86_400_000_000
+
+/// An Arrow string array: value `i` is `bytes[offsets[i]..offsets[i + 1]]`.
+pub struct Text {
+    pub offsets: Vec<i32>
+    pub bytes: std.bytes.Bytes
+    /// One bit per row, set when the row has a value. Empty while no row is NULL.
+    pub valid: Vec<u8>
+}
+
+pub fn Text.new() -> Text { Text { offsets: [0], bytes: std.bytes.Bytes.new(), valid: [] } }
+
+pub fn Text.len(t: Text) -> u64 { t.offsets.len() - 1 }
+
+@inline
+priv fn Text.push(mut t: Text, value: [u8]) {
+    if t.valid.len() > 0 { t.push_valid(true) }
+    t.bytes.push_bytes(value)
+    t.offsets.push(t.bytes.len().to_i32())
+}
+
+priv fn Text.push_null(mut t: Text) {
+    if t.valid.len() == 0 {
+        // Every row so far has a value. The spare byte marks the bitmap as in use.
+        let rows = t.len()
+        for _ in 0..rows / 8 { t.valid.push(0xff) }
+        let one: u64 = 1
+        t.valid.push(((one << (rows % 8)) - 1).to_u8())
+    }
+    t.push_valid(false)
+    t.offsets.push(t.bytes.len().to_i32())
+}
+
+priv fn Text.push_valid(mut t: Text, valid: bool) {
+    let row = t.len()
+    if row / 8 == t.valid.len() { t.valid.push(0) }
+    if valid {
+        let one: u64 = 1
+        t.valid[row / 8] = (t.valid[row / 8].to_u64() | (one << (row % 8))).to_u8()
+    }
+}
+
+pub fn Text.is_null(t: Text, row: u64) -> bool {
+    t.valid.len() > 0 && (t.valid[row / 8].to_u64() >> (row % 8)) & 1 == 0
+}
+
+pub fn Text.get(t: Text, row: u64) -> [u8] {
+    t.bytes.view_range(t.offsets[row].to_u64(), t.offsets[row + 1].to_u64())
+}
+
+/// `sigiro_spans`, in column order.
+pub struct Spans {
+    pub timestamp: Vec<i64>
+    pub end_timestamp: Vec<i64>
+    pub duration: Vec<i64>
+    pub trace_id: Text
+    pub span_id: Text
+    pub parent_span_id: Text
+    pub trace_state: Text
+    pub service_name: Text
+    pub service_namespace: Text
+    pub service_instance_id: Text
+    pub span_name: Text
+    pub span_kind: Vec<i32>
+    pub status_code: Vec<i32>
+    pub status_message: Text
+    pub resource_attributes: Text
+    pub scope_name: Text
+    pub scope_version: Text
+    pub scope_attributes: Text
+    pub span_attributes: Text
+    pub events_json: Text
+    pub links_json: Text
+    pub dropped_attributes_count: Vec<i32>
+    pub dropped_events_count: Vec<i32>
+    pub dropped_links_count: Vec<i32>
+    pub flags: Vec<i32>
+    pub span_attribute_refs: Text
+}
+
+/// `sigiro_span_values`: attribute values too large to repeat in every span.
+pub struct Values {
+    pub timestamp: Vec<i64>
+    pub hash: Text
+    pub value: Text
+}
+
+pub struct Traces {
+    pub spans: Spans
+    pub values: Values
+    /// Spans that ended before they started, stored with a duration of 0.
+    pub clamped_spans: u64
+}
+
+pub fn Traces.new() -> Traces {
+    Traces {
+        spans: Spans {
+            timestamp: [], end_timestamp: [], duration: [],
+            trace_id: Text.new(), span_id: Text.new(), parent_span_id: Text.new(),
+            trace_state: Text.new(), service_name: Text.new(), service_namespace: Text.new(),
+            service_instance_id: Text.new(), span_name: Text.new(),
+            span_kind: [], status_code: [], status_message: Text.new(),
+            resource_attributes: Text.new(), scope_name: Text.new(), scope_version: Text.new(),
+            scope_attributes: Text.new(), span_attributes: Text.new(), events_json: Text.new(),
+            links_json: Text.new(), dropped_attributes_count: [], dropped_events_count: [],
+            dropped_links_count: [], flags: [], span_attribute_refs: Text.new(),
+        }
+        values: Values { timestamp: [], hash: Text.new(), value: Text.new() }
+        clamped_spans: 0
+    }
+}
+
+priv fn Text.clear(mut t: Text) {
+    t.offsets.truncate(1)
+    t.bytes.clear()
+    t.valid.clear()
+}
+
+priv fn Traces.clear(mut t: Traces) {
+    t.spans.timestamp.clear()
+    t.spans.end_timestamp.clear()
+    t.spans.duration.clear()
+    t.spans.trace_id.clear()
+    t.spans.span_id.clear()
+    t.spans.parent_span_id.clear()
+    t.spans.trace_state.clear()
+    t.spans.service_name.clear()
+    t.spans.service_namespace.clear()
+    t.spans.service_instance_id.clear()
+    t.spans.span_name.clear()
+    t.spans.span_kind.clear()
+    t.spans.status_code.clear()
+    t.spans.status_message.clear()
+    t.spans.resource_attributes.clear()
+    t.spans.scope_name.clear()
+    t.spans.scope_version.clear()
+    t.spans.scope_attributes.clear()
+    t.spans.span_attributes.clear()
+    t.spans.events_json.clear()
+    t.spans.links_json.clear()
+    t.spans.dropped_attributes_count.clear()
+    t.spans.dropped_events_count.clear()
+    t.spans.dropped_links_count.clear()
+    t.spans.flags.clear()
+    t.spans.span_attribute_refs.clear()
+    t.values.timestamp.clear()
+    t.values.hash.clear()
+    t.values.value.clear()
+    t.clamped_spans = 0
+}
+
+/// Buffers kept between requests.
+pub struct Scratch {
+    priv json: std.bytes.Bytes
+    priv sorted: std.bytes.Bytes
+    priv events: std.bytes.Bytes
+    priv links: std.bytes.Bytes
+    priv attributes: Object
+    priv refs: Vec<Ref>
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        json: std.bytes.Bytes.new(), sorted: std.bytes.Bytes.new(),
+        events: std.bytes.Bytes.new(), links: std.bytes.Bytes.new(),
+        attributes: Object { start: 0, members: [], ordered: true }, refs: [],
+    }
+}
+
+@derive(Copy)
+priv enum Value {
+    None
+    Str(sigiro.wire.Range)
+    Bool(bool)
+    Int(i64)
+    Double(f64)
+    Bytes(sigiro.wire.Range)
+    /// An `ArrayValue` message and the depth left inside it.
+    Array { message: sigiro.wire.Range, depth: u64 }
+    /// A `KeyValueList` message and the depth left inside it.
+    Map { message: sigiro.wire.Range, depth: u64 }
+}
+
+/// Whether sigiro stores the value: JSON has no NaN or infinity.
+priv fn Value.stored(v: Value) -> bool {
+    match v {
+        .None => false
+        .Double(x) => std.f64.is_finite(x)
+        _ => true
+    }
+}
+
+priv fn parse_value(d: [u8], message: sigiro.wire.Range, depth: u64) -> Value fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    let value: Value = .None
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => { value = .Str(sigiro.wire.text(d, mut at, end)?) }
+            16 => { value = .Bool(sigiro.wire.varint(d, mut at, end)? != 0) }
+            24 => { value = .Int(std.u64.cast_signed(sigiro.wire.varint(d, mut at, end)?)) }
+            33 => { value = .Double(std.f64.from_bits(sigiro.wire.fixed64(d, mut at, end)?)) }
+            // prost merges a repeated array or map; no exporter sends one, so refuse it.
+            42 => {
+                if value is .Array { .. } { fail sigiro.wire.Bad {} }
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                value = .Array { message: inner, depth: sigiro.wire.enter(depth)? }
+            }
+            50 => {
+                if value is .Map { .. } { fail sigiro.wire.Bad {} }
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                value = .Map { message: inner, depth: sigiro.wire.enter(depth)? }
+            }
+            58 => { value = .Bytes(sigiro.wire.bytes(d, mut at, end)?) }
+            64 => { value = .Int(sigiro.wire.varint(d, mut at, end)?.to_i32().to_i64()) }
+            _ => {
+                if k >> 3 <= 8 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    value
+}
+
+@derive(Copy)
+priv struct Attribute {
+    key: sigiro.wire.Range
+    value: Value
+}
+
+priv fn parse_attribute(d: [u8], message: sigiro.wire.Range, depth: u64) -> Attribute fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    let out = Attribute { key: sigiro.wire.Range {}, value: .None }
+    let seen = false
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => { out.key = sigiro.wire.text(d, mut at, end)? }
+            18 => {
+                if seen { fail sigiro.wire.Bad {} }
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                out.value = parse_value(d, inner, sigiro.wire.enter(depth)?)?
+                seen = true
+            }
+            24 => { let _ = sigiro.wire.varint(d, mut at, end)? }
+            _ => {
+                if k >> 3 <= 3 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    out
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+}
+
+/// Append `value`'s JSON to `json`. The value must be `stored`.
+priv fn push_value(d: [u8], mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes, value: Value) fails { sigiro.wire.Bad } {
+    match value {
+        .None => {}
+        .Str(r) => std.json.push_str_bytes(mut json, d[r.from..r.to])
+        .Bool(b) => json.push_str(if b { "true" } else { "false" })
+        .Int(i) => json.push_i64(i)
+        .Double(x) => {
+            let digits: [u8; 40] = [0u8; 40]
+            let n: u64 = 0
+            std.json.put_f64(mut digits, mut n, x)
+            json.push_bytes(digits[0..n])
+        }
+        .Bytes(r) => {
+            json.push_byte('"')
+            push_hex(mut json, d[r.from..r.to])
+            json.push_byte('"')
+        }
+        .Array { message, depth } => push_array(d, mut json, mut sorted, message, depth)?
+        .Map { message, depth } => push_map(d, mut json, mut sorted, message, depth)?
+    }
+}
+
+priv fn push_array(d: [u8], mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes, message: sigiro.wire.Range, depth: u64) fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    json.push_byte('[')
+    let start = json.len()
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        if k == 10 {
+            let inner = sigiro.wire.bytes(d, mut at, end)?
+            let item = parse_value(d, inner, sigiro.wire.enter(depth)?)?
+            if item.stored() {
+                if json.len() > start { json.push_byte(',') }
+                push_value(d, mut json, mut sorted, item)?
+            }
+        } else {
+            if k >> 3 == 1 { fail sigiro.wire.Bad {} }
+            sigiro.wire.skip(d, mut at, end, k, depth)?
+        }
+    }
+    json.push_byte(']')
+}
+
+priv fn push_map(d: [u8], mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes, message: sigiro.wire.Range, depth: u64) fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    let object = Object { start: 0, members: [], ordered: true }
+    object.open(mut json)
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        if k == 10 {
+            let inner = sigiro.wire.bytes(d, mut at, end)?
+            let a = parse_attribute(d, inner, sigiro.wire.enter(depth)?)?
+            let _ = object.push(d, mut json, mut sorted, a)?
+        } else {
+            if k >> 3 == 1 { fail sigiro.wire.Bad {} }
+            sigiro.wire.skip(d, mut at, end, k, depth)?
+        }
+    }
+    object.close(d, mut json, mut sorted)
+}
+
+/// One member of a JSON object already written: `"key":value` is `json[from..to]`.
+@derive(Copy)
+priv struct Member {
+    key: sigiro.wire.Range
+    from: u64
+    to: u64
+}
+
+/// A JSON object being written at the end of a buffer. Members go out in arrival order; `close`
+/// reorders them only when the keys did not already arrive sorted and unique.
+priv struct Object {
+    start: u64
+    members: Vec<Member>
+    ordered: bool
+}
+
+priv fn Object.open(mut o: Object, mut json: std.bytes.Bytes) {
+    o.start = json.len()
+    json.push_byte('{')
+    o.members.clear()
+    o.ordered = true
+}
+
+/// Write one member and return where its value starts, or `.None` if it is not stored.
+priv fn Object.push(mut o: Object, d: [u8], mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes, a: Attribute) -> Option<u64> fails { sigiro.wire.Bad } {
+    if !a.value.stored() { return .None }
+    let count = o.members.len()
+    if count > 0 {
+        json.push_byte(',')
+        let last = o.members[count - 1].key
+        if o.ordered && !(std.bytes.cmp(d[last.from..last.to], d[a.key.from..a.key.to]) is .Less) {
+            o.ordered = false
+        }
+    }
+    let from = json.len()
+    std.json.push_str_bytes(mut json, d[a.key.from..a.key.to])
+    json.push_byte(':')
+    let value_at = json.len()
+    push_value(d, mut json, mut sorted, a.value)?
+    o.members.push(Member { key: a.key, from, to: json.len() })
+    .Some(value_at)
+}
+
+/// Take the member just written back out.
+priv fn Object.pop(mut o: Object, mut json: std.bytes.Bytes, ordered_before: bool) {
+    let count = o.members.len() - 1
+    o.members.truncate(count)
+    o.ordered = ordered_before
+    json.truncate(if count > 0 { o.members[count - 1].to } else { o.start + 1 })
+}
+
+priv fn Object.close(mut o: Object, d: [u8], mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes) {
+    if !o.ordered {
+        // Stable, so the last of several equal keys is the last to arrive, and wins.
+        o.members.sort_by { a, b => std.bytes.cmp(d[a.key.from..a.key.to], d[b.key.from..b.key.to]) }
+        let base = sorted.len()
+        for i in 0..o.members.len() {
+            let m = o.members[i]
+            if i + 1 < o.members.len() {
+                let next = o.members[i + 1].key
+                if std.bytes.eq(d[next.from..next.to], d[m.key.from..m.key.to]) { continue }
+            }
+            if sorted.len() > base { sorted.push_byte(',') }
+            sorted.push_bytes(json.view_range(m.from, m.to))
+        }
+        json.truncate(o.start + 1)
+        json.push_bytes(sorted.view_range(base, sorted.len()))
+        sorted.truncate(base)
+    }
+    json.push_byte('}')
+}
+
+/// What every span of one resource shares.
+priv struct Resource {
+    json: std.bytes.Bytes
+    service_name: sigiro.wire.Range = sigiro.wire.Range {}
+    service_namespace: sigiro.wire.Range = sigiro.wire.Range {}
+    service_instance_id: sigiro.wire.Range = sigiro.wire.Range {}
+}
+
+priv struct Scope {
+    json: std.bytes.Bytes
+    /// Whether the request names a scope at all.
+    present: bool = false
+    name: sigiro.wire.Range = sigiro.wire.Range {}
+    version: sigiro.wire.Range = sigiro.wire.Range {}
+}
+
+/// Decode an `ExportTraceServiceRequest` into `out`, replacing what it held but keeping its buffers.
+/// After a refusal `out` holds part of the request and must not be stored.
+pub fn traces(d: [u8], mut s: Scratch, mut out: Traces) fails { sigiro.wire.Bad } {
+    out.clear()
+    let at: u64 = 0
+    let end = d.len()
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        if k == 10 {
+            let message = sigiro.wire.bytes(d, mut at, end)?
+            resource_spans(d, message, sigiro.wire.enter(sigiro.wire.MAX_DEPTH)?, mut s, mut out)?
+        } else {
+            if k >> 3 == 1 { fail sigiro.wire.Bad {} }
+            sigiro.wire.skip(d, mut at, end, k, sigiro.wire.MAX_DEPTH)?
+        }
+    }
+}
+
+priv fn resource_spans(d: [u8], message: sigiro.wire.Range, depth: u64, mut s: Scratch, mut out: Traces) fails { sigiro.wire.Bad } {
+    // The resource may follow its spans, so read it first.
+    let resource = Resource { json: std.bytes.Bytes.new() }
+    let object = Object { start: 0, members: [], ordered: true }
+    object.open(mut resource.json)
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                read_resource(d, inner, sigiro.wire.enter(depth)?, mut s, mut object, mut resource)?
+            }
+            18 => { let _ = sigiro.wire.bytes(d, mut at, end)? }
+            26 => { let _ = sigiro.wire.text(d, mut at, end)? }
+            _ => {
+                if k >> 3 <= 3 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    object.close(d, mut resource.json, mut s.sorted)
+
+    at = message.from
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        if k == 18 {
+            let inner = sigiro.wire.bytes(d, mut at, end)?
+            scope_spans(d, inner, sigiro.wire.enter(depth)?, mut s, resource, mut out)?
+        } else {
+            sigiro.wire.skip(d, mut at, end, k, depth)?
+        }
+    }
+}
+
+priv fn read_resource(d: [u8], message: sigiro.wire.Range, depth: u64, mut s: Scratch, mut object: Object, mut resource: Resource) fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                let a = parse_attribute(d, inner, sigiro.wire.enter(depth)?)?
+                if a.value is .Str(r) && !r.is_empty() { resource.note(d[a.key.from..a.key.to], r) }
+                let _ = object.push(d, mut resource.json, mut s.sorted, a)?
+            }
+            16 => { let _ = sigiro.wire.varint(d, mut at, end)? }
+            26 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                check_entity(d, inner, sigiro.wire.enter(depth)?)?
+            }
+            _ => {
+                if k >> 3 <= 3 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+}
+
+/// Remember the first non-empty value of each attribute that has its own column.
+priv fn Resource.note(mut r: Resource, key: [u8], value: sigiro.wire.Range) {
+    if std.bytes.eq(key, "service.name") {
+        if r.service_name.is_empty() { r.service_name = value }
+    } else if std.bytes.eq(key, "service.namespace") {
+        if r.service_namespace.is_empty() { r.service_namespace = value }
+    } else if std.bytes.eq(key, "service.instance.id") {
+        if r.service_instance_id.is_empty() { r.service_instance_id = value }
+    }
+}
+
+/// Entity references are not stored, but a malformed one still refuses the request.
+priv fn check_entity(d: [u8], message: sigiro.wire.Range, depth: u64) fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        if k >> 3 <= 4 {
+            if k & 7 != 2 { fail sigiro.wire.Bad {} }
+            let _ = sigiro.wire.text(d, mut at, end)?
+        } else {
+            sigiro.wire.skip(d, mut at, end, k, depth)?
+        }
+    }
+}
+
+priv fn scope_spans(d: [u8], message: sigiro.wire.Range, depth: u64, mut s: Scratch, resource: Resource, mut out: Traces) fails { sigiro.wire.Bad } {
+    let scope = Scope { json: std.bytes.Bytes.new() }
+    let object = Object { start: 0, members: [], ordered: true }
+    object.open(mut scope.json)
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                read_scope(d, inner, sigiro.wire.enter(depth)?, mut s, mut object, mut scope)?
+            }
+            18 => { let _ = sigiro.wire.bytes(d, mut at, end)? }
+            26 => { let _ = sigiro.wire.text(d, mut at, end)? }
+            _ => {
+                if k >> 3 <= 3 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    object.close(d, mut scope.json, mut s.sorted)
+
+    at = message.from
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        if k == 18 {
+            let inner = sigiro.wire.bytes(d, mut at, end)?
+            read_span(d, inner, sigiro.wire.enter(depth)?, mut s, resource, scope, mut out)?
+        } else {
+            sigiro.wire.skip(d, mut at, end, k, depth)?
+        }
+    }
+}
+
+priv fn read_scope(d: [u8], message: sigiro.wire.Range, depth: u64, mut s: Scratch, mut object: Object, mut scope: Scope) fails { sigiro.wire.Bad } {
+    scope.present = true
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => { scope.name = sigiro.wire.text(d, mut at, end)? }
+            18 => { scope.version = sigiro.wire.text(d, mut at, end)? }
+            26 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                let a = parse_attribute(d, inner, sigiro.wire.enter(depth)?)?
+                let _ = object.push(d, mut scope.json, mut s.sorted, a)?
+            }
+            32 => { let _ = sigiro.wire.varint(d, mut at, end)? }
+            _ => {
+                if k >> 3 <= 4 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+}
+
+priv fn micros(nanos: u64) -> i64 fails { sigiro.wire.Bad } {
+    if nanos >> 63 != 0 { fail sigiro.wire.Bad {} }
+    (nanos / 1000).to_i64()
+}
+
+/// Append an ID of exactly `size` bytes, not all zero, as hex.
+priv fn push_id(mut column: Text, id: [u8], size: u64) fails { sigiro.wire.Bad } {
+    if id.len() != size || !id.any({ b => b != 0 }) { fail sigiro.wire.Bad {} }
+    let hex: [u8; 32] = [0u8; 32]
+    for i in 0..size {
+        hex[2 * i] = std.enc.hex_digit_lower((id[i] >> 4).to_u64())
+        hex[2 * i + 1] = std.enc.hex_digit_lower((id[i] & 15).to_u64())
+    }
+    column.push(hex[0..2 * size])
+}
+
+priv fn push_optional(mut column: Text, value: [u8]) {
+    if value.len() == 0 { column.push_null() } else { column.push(value) }
+}
+
+/// A large value's attribute key, and its row in `sigiro_span_values`.
+@derive(Copy)
+priv struct Ref {
+    key: sigiro.wire.Range
+    row: u64
+}
+
+priv fn read_span(d: [u8], message: sigiro.wire.Range, depth: u64, mut s: Scratch, resource: Resource, scope: Scope, mut out: Traces) fails { sigiro.wire.Bad } {
+    s.json.clear()
+    s.events.clear()
+    s.links.clear()
+    s.refs.clear()
+    s.attributes.open(mut s.json)
+    let none = sigiro.wire.Range {}
+    let trace_id = none
+    let span_id = none
+    let parent = none
+    let state = none
+    let name = none
+    let status = none
+    let kind: i32 = 0
+    let code: i32 = 0
+    let flags: i32 = 0
+    let start: u64 = 0
+    let finish: u64 = 0
+    let dropped_attributes: i32 = 0
+    let dropped_events: i32 = 0
+    let dropped_links: i32 = 0
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => { trace_id = sigiro.wire.bytes(d, mut at, end)? }
+            18 => { span_id = sigiro.wire.bytes(d, mut at, end)? }
+            26 => { state = sigiro.wire.text(d, mut at, end)? }
+            34 => { parent = sigiro.wire.bytes(d, mut at, end)? }
+            42 => { name = sigiro.wire.text(d, mut at, end)? }
+            48 => { kind = sigiro.wire.varint(d, mut at, end)?.to_i32() }
+            57 => { start = sigiro.wire.fixed64(d, mut at, end)? }
+            65 => { finish = sigiro.wire.fixed64(d, mut at, end)? }
+            74 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                let a = parse_attribute(d, inner, sigiro.wire.enter(depth)?)?
+                let ordered = s.attributes.ordered
+                let written = s.attributes.push(d, mut s.json, mut s.sorted, a)?
+                if written is .Some(from) && s.json.len() - from >= LARGE_VALUE_BYTES {
+                    s.refs.push(Ref { key: a.key, row: out.values.value.len() })
+                    out.values.value.push(s.json.view_range(from, s.json.len()))
+                    s.attributes.pop(mut s.json, ordered)
+                }
+            }
+            80 => { dropped_attributes = sigiro.wire.varint(d, mut at, end)?.to_i32() }
+            90 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                read_event(d, inner, sigiro.wire.enter(depth)?, mut s.events, mut s.sorted)?
+            }
+            96 => { dropped_events = sigiro.wire.varint(d, mut at, end)?.to_i32() }
+            106 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                read_link(d, inner, sigiro.wire.enter(depth)?, mut s.links, mut s.sorted)?
+            }
+            112 => { dropped_links = sigiro.wire.varint(d, mut at, end)?.to_i32() }
+            122 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                read_status(d, inner, sigiro.wire.enter(depth)?, mut status, mut code)?
+            }
+            133 => { flags = sigiro.wire.fixed32(d, mut at, end)?.to_i32() }
+            _ => {
+                if k >> 3 <= 16 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    s.attributes.close(d, mut s.json, mut s.sorted)
+
+    let timestamp = micros(start)?
+    let _ = micros(finish)?
+    if finish < start {
+        out.clamped_spans += 1
+        finish = start
+    }
+    if name.is_empty() { fail sigiro.wire.Bad {} }
+    out.spans.timestamp.push(timestamp)
+    out.spans.end_timestamp.push(micros(finish)?)
+    out.spans.duration.push(micros(finish - start)?)
+    push_id(mut out.spans.trace_id, d[trace_id.from..trace_id.to], 16)?
+    push_id(mut out.spans.span_id, d[span_id.from..span_id.to], 8)?
+    if parent.is_empty() {
+        out.spans.parent_span_id.push_null()
+    } else {
+        push_id(mut out.spans.parent_span_id, d[parent.from..parent.to], 8)?
+    }
+    push_optional(mut out.spans.trace_state, d[state.from..state.to])
+    if resource.service_name.is_empty() {
+        out.spans.service_name.push("unknown_service")
+    } else {
+        out.spans.service_name.push(d[resource.service_name.from..resource.service_name.to])
+    }
+    push_optional(mut out.spans.service_namespace, d[resource.service_namespace.from..resource.service_namespace.to])
+    push_optional(mut out.spans.service_instance_id, d[resource.service_instance_id.from..resource.service_instance_id.to])
+    out.spans.span_name.push(d[name.from..name.to])
+    out.spans.span_kind.push(kind)
+    out.spans.status_code.push(code)
+    push_optional(mut out.spans.status_message, d[status.from..status.to])
+    out.spans.resource_attributes.push(resource.json)
+    if scope.present {
+        out.spans.scope_name.push(d[scope.name.from..scope.name.to])
+        out.spans.scope_version.push(d[scope.version.from..scope.version.to])
+    } else {
+        out.spans.scope_name.push_null()
+        out.spans.scope_version.push_null()
+    }
+    out.spans.scope_attributes.push(scope.json)
+    out.spans.span_attributes.push(s.json)
+    s.events.push_str(if s.events.is_empty() { "[]" } else { "]" })
+    out.spans.events_json.push(s.events)
+    s.links.push_str(if s.links.is_empty() { "[]" } else { "]" })
+    out.spans.links_json.push(s.links)
+    out.spans.dropped_attributes_count.push(dropped_attributes)
+    out.spans.dropped_events_count.push(dropped_events)
+    out.spans.dropped_links_count.push(dropped_links)
+    out.spans.flags.push(flags)
+    push_refs(d, mut s, timestamp, mut out)
+}
+
+priv fn read_status(d: [u8], message: sigiro.wire.Range, depth: u64, mut text: sigiro.wire.Range, mut code: i32) fails { sigiro.wire.Bad } {
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            18 => { text = sigiro.wire.text(d, mut at, end)? }
+            24 => { code = sigiro.wire.varint(d, mut at, end)?.to_i32() }
+            _ => {
+                if k >> 3 == 2 || k >> 3 == 3 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+}
+
+priv fn read_event(d: [u8], message: sigiro.wire.Range, depth: u64, mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes) fails { sigiro.wire.Bad } {
+    json.push_byte(if json.is_empty() { '[' } else { ',' })
+    json.push_str("{\"attributes\":")
+    let object = Object { start: 0, members: [], ordered: true }
+    object.open(mut json)
+    let time: u64 = 0
+    let name = sigiro.wire.Range {}
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            9 => { time = sigiro.wire.fixed64(d, mut at, end)? }
+            18 => { name = sigiro.wire.text(d, mut at, end)? }
+            26 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                let a = parse_attribute(d, inner, sigiro.wire.enter(depth)?)?
+                let _ = object.push(d, mut json, mut sorted, a)?
+            }
+            32 => { let _ = sigiro.wire.varint(d, mut at, end)? }
+            _ => {
+                if k >> 3 <= 4 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    object.close(d, mut json, mut sorted)
+    json.push_str(",\"name\":")
+    std.json.push_str_bytes(mut json, d[name.from..name.to])
+    json.push_str(",\"time_unix_nano\":")
+    json.push_u64(time)
+    json.push_byte('}')
+}
+
+priv fn read_link(d: [u8], message: sigiro.wire.Range, depth: u64, mut json: std.bytes.Bytes, mut sorted: std.bytes.Bytes) fails { sigiro.wire.Bad } {
+    json.push_byte(if json.is_empty() { '[' } else { ',' })
+    json.push_str("{\"attributes\":")
+    let object = Object { start: 0, members: [], ordered: true }
+    object.open(mut json)
+    let trace_id = sigiro.wire.Range {}
+    let span_id = sigiro.wire.Range {}
+    let state = sigiro.wire.Range {}
+    let at = message.from
+    let end = message.to
+    while at < end {
+        let k = sigiro.wire.key(d, mut at, end)?
+        match k {
+            10 => { trace_id = sigiro.wire.bytes(d, mut at, end)? }
+            18 => { span_id = sigiro.wire.bytes(d, mut at, end)? }
+            26 => { state = sigiro.wire.text(d, mut at, end)? }
+            34 => {
+                let inner = sigiro.wire.bytes(d, mut at, end)?
+                let a = parse_attribute(d, inner, sigiro.wire.enter(depth)?)?
+                let _ = object.push(d, mut json, mut sorted, a)?
+            }
+            40 => { let _ = sigiro.wire.varint(d, mut at, end)? }
+            53 => { let _ = sigiro.wire.fixed32(d, mut at, end)? }
+            _ => {
+                if k >> 3 <= 6 { fail sigiro.wire.Bad {} }
+                sigiro.wire.skip(d, mut at, end, k, depth)?
+            }
+        }
+    }
+    object.close(d, mut json, mut sorted)
+    json.push_str(",\"span_id\":\"")
+    push_hex(mut json, d[span_id.from..span_id.to])
+    json.push_str("\",\"trace_id\":\"")
+    push_hex(mut json, d[trace_id.from..trace_id.to])
+    json.push_str("\",\"trace_state\":")
+    std.json.push_str_bytes(mut json, d[state.from..state.to])
+    json.push_byte('}')
+}
+
+/// The last microsecond of the UTC day containing `us`, which is not negative.
+priv fn day_end(us: i64) -> i64 { us - us % DAY_US + (DAY_US - 1) }
+
+/// Hash the large values this span just added and point the span at them.
+priv fn push_refs(d: [u8], mut s: Scratch, timestamp: i64, mut out: Traces) {
+    if s.refs.len() == 0 {
+        out.spans.span_attribute_refs.push_null()
+        return
+    }
+    for r in s.refs {
+        let digest = std.crypto.sha256(out.values.value.get(r.row))
+        s.json.clear()
+        push_hex(mut s.json, digest[0..16])
+        out.values.hash.push(s.json)
+        out.values.timestamp.push(day_end(timestamp))
+    }
+    s.refs.sort_by { a, b => std.bytes.cmp(d[a.key.from..a.key.to], d[b.key.from..b.key.to]) }
+    s.json.clear()
+    s.json.push_byte('{')
+    for i in 0..s.refs.len() {
+        let r = s.refs[i]
+        if i + 1 < s.refs.len() {
+            let next = s.refs[i + 1].key
+            if std.bytes.eq(d[next.from..next.to], d[r.key.from..r.key.to]) { continue }
+        }
+        if s.json.len() > 1 { s.json.push_byte(',') }
+        std.json.push_str_bytes(mut s.json, d[r.key.from..r.key.to])
+        s.json.push_str(":\"")
+        s.json.push_bytes(out.values.hash.get(r.row))
+        s.json.push_byte('"')
+    }
+    s.json.push_byte('}')
+    out.spans.span_attribute_refs.push(s.json)
+}

@@ -1,0 +1,53 @@
+/// Small cases. `bench/hcpc.sh` compares 200,128 whole requests with the Rust code.
+namespace sigiro.ingest
+
+/// Wrap `inner` as length-delimited field `number`.
+priv fn field(number: u64, inner: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte((number * 8 + 2).to_u8())
+    assert inner.len() < 128
+    out.push_byte(inner.len().to_u8())
+    for b in inner { out.push(b) }
+    out
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { for b in part { out.push(b) } }
+    out
+}
+
+/// `key: "text"` as a `KeyValue`.
+priv fn attribute(key: str, text: str) -> Vec<u8> { join([field(1, key), field(2, field(1, text))]) }
+
+priv fn request(span: Vec<Vec<u8>>) -> Vec<u8> {
+    let ids: Vec<Vec<u8>> = [field(1, "0123456789abcdef"), field(2, "01234567")]
+    field(1, field(2, field(2, join([join(ids), join(span)]))))
+}
+
+test "keys are sorted and the last of two equal keys wins" {
+    let out = Traces.new()
+    let scratch = Scratch.new()
+    let span: Vec<Vec<u8>> = [field(5, "op"), field(9, attribute("b", "1")), field(9, attribute("a", "\"\n")), field(9, attribute("b", "2"))]
+    traces(request(span), mut scratch, mut out)?
+    assert out.spans.span_attributes.get(0).to_vec() == std.bytes.of_str("{\"a\":\"\\\"\\n\",\"b\":\"2\"}")
+    assert out.spans.service_name.get(0).to_vec() == std.bytes.of_str("unknown_service")
+    assert out.spans.parent_span_id.is_null(0)
+}
+
+test "columns are replaced, not appended to, by the next request" {
+    let out = Traces.new()
+    let scratch = Scratch.new()
+    for _ in 0..2 { traces(request([field(5, "op")]), mut scratch, mut out)? }
+    assert out.spans.timestamp.len() == 1 && out.spans.span_name.len() == 1
+}
+
+test "a span without a name and a cut-off request are refused" {
+    let out = Traces.new()
+    let scratch = Scratch.new()
+    assert (try traces(request([]), mut scratch, mut out)) is .Err(_)
+    let whole = request([field(5, "op")])
+    for n in 1..whole.len() {
+        assert (try traces(whole.view_range(0, n), mut scratch, mut out)) is .Err(_)
+    }
+}

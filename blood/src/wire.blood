@@ -1,0 +1,110 @@
+/// Reading protobuf in place. Accepts and rejects the same bytes as prost, which sigiro uses today.
+/// A message is a `Range` of the request; `at` walks it and `end` is where it stops.
+namespace sigiro.wire
+
+/// The payload is not a valid OTLP request, or sigiro refuses it.
+@derive(Copy, Eq, Show)
+pub struct Bad {}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+pub fn Range.is_empty(r: Range) -> bool { r.from == r.to }
+
+/// Messages may nest this deep, as in prost.
+pub const MAX_DEPTH: u64 = 100
+
+pub fn enter(depth: u64) -> u64 fails { Bad } {
+    if depth == 0 { fail Bad {} }
+    depth - 1
+}
+
+/// The next field's key: its number times 8, plus its wire type.
+@inline
+pub fn key(d: [u8], mut at: u64, end: u64) -> u64 fails { Bad } {
+    let k = varint(d, mut at, end)?
+    if k < 8 || k > 0xffff_ffff { fail Bad {} }
+    k
+}
+
+@inline @overflow(wrap)
+pub fn varint(d: [u8], mut at: u64, end: u64) -> u64 fails { Bad } {
+    if at >= end { fail Bad {} }
+    let first = d[at].to_u64()
+    at += 1
+    if first < 0x80 { return first }
+    varint_rest(d, mut at, end, first & 0x7f)?
+}
+
+@overflow(wrap)
+priv fn varint_rest(d: [u8], mut at: u64, end: u64, first: u64) -> u64 fails { Bad } {
+    let value = first
+    for i in 1..10u64 {
+        if at >= end { fail Bad {} }
+        let byte = d[at].to_u64()
+        at += 1
+        value |= (byte & 0x7f) << (7 * i)
+        if byte < 0x80 {
+            if i == 9 && byte > 1 { fail Bad {} }
+            return value
+        }
+    }
+    fail Bad {}
+}
+
+@inline
+pub fn fixed64(d: [u8], mut at: u64, end: u64) -> u64 fails { Bad } {
+    if end - at < 8 { fail Bad {} }
+    let v = std.bytes.load_u64_le(d, at)
+    at += 8
+    v
+}
+
+@inline
+pub fn fixed32(d: [u8], mut at: u64, end: u64) -> u32 fails { Bad } {
+    if end - at < 4 { fail Bad {} }
+    let v = std.bytes.load_u32_le(d, at)
+    at += 4
+    v
+}
+
+@inline
+pub fn bytes(d: [u8], mut at: u64, end: u64) -> Range fails { Bad } {
+    let len = varint(d, mut at, end)?
+    if len > end - at { fail Bad {} }
+    let from = at
+    at += len
+    Range { from, to: at }
+}
+
+@inline
+pub fn text(d: [u8], mut at: u64, end: u64) -> Range fails { Bad } {
+    let r = bytes(d, mut at, end)?
+    if !std.bytes.is_valid_utf8(d[r.from..r.to]) { fail Bad {} }
+    r
+}
+
+/// Skip a field this schema does not know.
+pub fn skip(d: [u8], mut at: u64, end: u64, k: u64, depth: u64) fails { Bad } {
+    match k & 7 {
+        0 => { let _ = varint(d, mut at, end)? }
+        1 => { let _ = fixed64(d, mut at, end)? }
+        2 => { let _ = bytes(d, mut at, end)? }
+        3 => {
+            let inner = enter(depth)?
+            while true {
+                let next = key(d, mut at, end)?
+                if next & 7 == 4 {
+                    if next >> 3 != k >> 3 { fail Bad {} }
+                    return
+                }
+                skip(d, mut at, end, next, inner)?
+            }
+        }
+        5 => { let _ = fixed32(d, mut at, end)? }
+        _ => fail Bad {}
+    }
+}
