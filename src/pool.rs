@@ -900,6 +900,22 @@ pub(crate) fn set_ducklake_catalog_policy(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// DuckDB's worker threads take the default stack, which `build.rs` raises from musl's 128 KiB.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn threads_get_a_full_stack_by_default() {
+        let mut bytes = 0;
+        // SAFETY: `attr` is initialized before it is read and destroyed once; `bytes` outlives the
+        // call that writes it.
+        unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            assert_eq!(libc::pthread_attr_init(&mut attr), 0);
+            assert_eq!(libc::pthread_attr_getstacksize(&attr, &mut bytes), 0);
+            libc::pthread_attr_destroy(&mut attr);
+        }
+        assert!(bytes >= 8 << 20, "{bytes} bytes");
+    }
+
     /// A local project's readers, all but one held by the returned guards.
     fn readers_with_one_free() -> (tempfile::TempDir, ReaderPool, Vec<ReaderConnection>) {
         let dir = tempfile::tempdir().unwrap();

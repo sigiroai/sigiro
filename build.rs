@@ -22,6 +22,7 @@ fn main() {
             println!("cargo:rustc-link-arg=-lstdc++");
 
             println!("cargo:rustc-link-arg=-lc");
+            println!("cargo:rustc-link-arg=-Wl,-z,stack-size={THREAD_STACK_BYTES}");
         }
         Ok("macos") => {
             println!("cargo:rustc-link-arg=-lc++");
@@ -34,6 +35,12 @@ fn main() {
         _ => {}
     }
 }
+
+/// The stack of a thread that asks for no particular size, as DuckDB's worker threads do not.
+/// musl gives those 128 KiB unless the executable names a size, and planning a DuckLake query on a
+/// worker needs more: it overflowed and killed the process. 8 MiB is glibc's size and musl's
+/// maximum; only the pages a thread touches take memory.
+const THREAD_STACK_BYTES: usize = 8 << 20;
 
 /// `src/dashboard.rs` embeds `dashboard/dist/dashboard`, the dashboard's static
 /// export. Release builds set `SIGIRO_REQUIRE_DASHBOARD=1` so a binary cannot
