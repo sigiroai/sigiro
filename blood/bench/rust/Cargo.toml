@@ -1,0 +1,24 @@
+# The Rust half of the trace-ingest comparison in ../README.md. Its own workspace: nothing ships it.
+[package]
+name = "ingest-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+# Use the C library's malloc, as Blood does, instead of jemalloc, as sigiro does.
+musl-malloc = []
+
+[dependencies]
+arrow = { version = "60", default-features = false }
+serde_json = "1"
+sha2 = "0.11"
+sigiro-segments = { path = "../../../crates/segments" }
+tikv-jemallocator = "0.7"
+zmij = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

@@ -46,4 +46,11 @@ cat > env.sh <<END
 export PATH=$root/tc:$root/bin:$lld/bin:\$PATH
 export BLOOD_CC=$root/bin/clang BLOOD_MUSL_SYSROOT=$root/sysroot
 END
+# Rust, for bench/: the version rust-toolchain.toml pins, without sigiro's whole dev shell.
+nix build --impure --out-link rust --expr '
+  let pkgs = import (builtins.getFlake "'"$nixpkgs"'") {
+    system = "x86_64-linux";
+    overlays = [ (builtins.getFlake "github:oxalica/rust-overlay/6b05b928a40211beecaaa294e6f719aa2145a2a8").overlays.default ];
+  };
+  in pkgs.rust-bin.stable."1.99.1".minimal.override { targets = [ "x86_64-unknown-linux-musl" ]; }'
 echo "ready: $root"
