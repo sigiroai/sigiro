@@ -7,25 +7,24 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 
 use crate::otel_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
 
-/// Attributes as a JSON object: keys sorted, the last of several equal keys kept, and attributes
-/// JSON cannot hold (no value, NaN, infinity) left out.
-pub(crate) struct Attributes<'a>(Vec<&'a KeyValue>);
+/// Attributes as a JSON object: keys sorted, and the last of several equal keys kept.
+pub(crate) struct Attributes<'a>(Vec<(&'a str, ValueRef<'a>)>);
 
 impl<'a> Attributes<'a> {
-    pub(crate) fn new(attributes: impl IntoIterator<Item = &'a KeyValue>) -> Self {
-        let mut members: Vec<&KeyValue> = attributes
-            .into_iter()
-            .filter(|kv| kv.value.as_ref().is_some_and(has_json))
-            .collect();
-        members.sort_by(|a, b| a.key.cmp(&b.key));
+    pub(crate) fn new(mut members: Vec<(&'a str, ValueRef<'a>)>) -> Self {
+        members.sort_by_key(|(key, _)| *key);
         members.dedup_by(|later, kept| {
-            let same = later.key == kept.key;
+            let same = later.0 == kept.0;
             if same {
-                *kept = later;
+                std::mem::swap(later, kept);
             }
             same
         });
         Self(members)
+    }
+
+    pub(crate) fn of(attributes: &'a [KeyValue]) -> Self {
+        Self::new(storable(attributes).collect())
     }
 
     pub(crate) fn to_json(&self) -> String {
@@ -36,40 +35,83 @@ impl<'a> Attributes<'a> {
 impl Serialize for Attributes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for kv in &self.0 {
-            map.serialize_entry(&kv.key, &kv.value.as_ref().map(Json))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
         }
         map.end()
     }
 }
 
-/// Whether JSON can hold the value.
-pub(crate) fn has_json(value: &AnyValue) -> bool {
-    match &value.value {
-        None => false,
-        Some(Value::DoubleValue(d)) => d.is_finite(),
-        Some(_) => true,
+/// The attributes JSON can hold, in the order sent.
+pub(crate) fn storable(attributes: &[KeyValue]) -> impl Iterator<Item = (&str, ValueRef<'_>)> {
+    attributes
+        .iter()
+        .filter_map(|kv| Some((kv.key.as_str(), ValueRef::new(kv.value.as_ref()?)?)))
+}
+
+/// An attribute value JSON can hold, borrowed from wherever it was decoded.
+pub(crate) enum ValueRef<'a> {
+    Str(&'a str),
+    Bool(bool),
+    Int(i64),
+    /// Finite; see [`ValueRef::double`].
+    Double(f64),
+    Bytes(&'a [u8]),
+    /// An array or a map.
+    Nested(&'a AnyValue),
+    /// An array or a map decoded for this value; see [`ValueRef::nested`].
+    Owned(Box<AnyValue>),
+}
+
+impl<'a> ValueRef<'a> {
+    pub(crate) fn new(value: &'a AnyValue) -> Option<Self> {
+        Some(match value.value.as_ref()? {
+            Value::StringValue(s) => Self::Str(s),
+            Value::StringValueStrindex(i) => Self::Int(i64::from(*i)),
+            Value::BoolValue(b) => Self::Bool(*b),
+            Value::IntValue(i) => Self::Int(*i),
+            Value::DoubleValue(d) => return Self::double(*d),
+            Value::BytesValue(bytes) => Self::Bytes(bytes),
+            Value::ArrayValue(_) | Value::KvlistValue(_) => Self::Nested(value),
+        })
+    }
+
+    /// `None` for NaN and infinity, which JSON does not have.
+    pub(crate) fn double(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self::Double(value))
+    }
+
+    /// `None` unless the value is an array or a map.
+    pub(crate) fn nested(value: AnyValue) -> Option<Self> {
+        matches!(
+            value.value,
+            Some(Value::ArrayValue(_) | Value::KvlistValue(_))
+        )
+        .then(|| Self::Owned(Box::new(value)))
     }
 }
 
-/// One attribute value as JSON; null when [`has_json`] is false.
-pub(crate) struct Json<'a>(pub(crate) &'a AnyValue);
-
-impl Serialize for Json<'_> {
+impl Serialize for ValueRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.0.value {
-            None => serializer.serialize_unit(),
-            Some(Value::StringValue(s)) => serializer.serialize_str(s),
-            Some(Value::StringValueStrindex(i)) => serializer.serialize_i32(*i),
-            Some(Value::BoolValue(b)) => serializer.serialize_bool(*b),
-            Some(Value::IntValue(i)) => serializer.serialize_i64(*i),
-            Some(Value::DoubleValue(d)) => serializer.serialize_f64(*d),
-            Some(Value::ArrayValue(array)) => {
-                serializer.collect_seq(array.values.iter().filter(|v| has_json(v)).map(Json))
-            }
-            Some(Value::KvlistValue(list)) => Attributes::new(&list.values).serialize(serializer),
-            Some(Value::BytesValue(bytes)) => serializer.serialize_str(&const_hex::encode(bytes)),
+        match self {
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Int(i) => serializer.serialize_i64(*i),
+            Self::Double(d) => serializer.serialize_f64(*d),
+            Self::Bytes(bytes) => serializer.serialize_str(&const_hex::encode(bytes)),
+            Self::Nested(value) => serialize_nested(value, serializer),
+            Self::Owned(value) => serialize_nested(value, serializer),
         }
+    }
+}
+
+fn serialize_nested<S: Serializer>(value: &AnyValue, serializer: S) -> Result<S::Ok, S::Error> {
+    match &value.value {
+        Some(Value::ArrayValue(array)) => {
+            serializer.collect_seq(array.values.iter().filter_map(ValueRef::new))
+        }
+        Some(Value::KvlistValue(list)) => Attributes::of(&list.values).serialize(serializer),
+        _ => serializer.serialize_unit(),
     }
 }
 
@@ -101,7 +143,7 @@ mod tests {
             kv("none", None),
         ];
         assert_eq!(
-            Attributes::new(&attributes).to_json(),
+            Attributes::of(&attributes).to_json(),
             r#"{"a":"quote \" and \n","b":2}"#
         );
     }
@@ -136,7 +178,7 @@ mod tests {
         });
         for value in values.into_iter().chain([list, array]).map(any) {
             assert_eq!(
-                serde_json::to_string(&Json(&value)).unwrap(),
+                serde_json::to_string(&ValueRef::new(&value)).unwrap(),
                 any_value_to_json(&value).unwrap().to_string()
             );
         }

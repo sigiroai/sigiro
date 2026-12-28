@@ -14,6 +14,8 @@ use crate::otel_proto::tonic::{
     resource::v1::Resource,
 };
 use crate::span_values::SpanValueBuilders;
+use crate::spans::{SpanRef, decode_request, decode_span};
+use crate::wire::Refused;
 use crate::{timestamp_builder, timestamp_field};
 
 #[inline]
@@ -174,9 +176,9 @@ pub struct TraceBuilders {
 }
 
 impl TraceBuilders {
-    pub(crate) fn new() -> Self {
+    fn new(split_values: bool) -> Self {
         Self {
-            values: None,
+            values: split_values.then(SpanValueBuilders::default),
             clamped_spans: 0,
             span_attribute_refs: StringBuilder::new(),
             timestamp: timestamp_builder(),
@@ -207,11 +209,7 @@ impl TraceBuilders {
         }
     }
 
-    fn append_span(
-        &mut self,
-        span: &crate::otel_proto::tonic::trace::v1::Span,
-        origin: &Origin,
-    ) -> Result<(), DecodeError> {
+    fn append_span(&mut self, span: SpanRef<'_>, origin: &Origin) -> Result<(), DecodeError> {
         let start = i64::try_from(span.start_time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
                 "timestamp overflow: start_time_unix_nano {} exceeds i64::MAX",
@@ -233,9 +231,9 @@ impl TraceBuilders {
         self.end_timestamp.append_value(nanos_to_micros(end));
         self.duration.append_value(nanos_to_micros(end - start));
 
-        let trace_id = hex_id::<16>("trace_id", &span.trace_id)?;
-        let span_id = hex_id::<8>("span_id", &span.span_id)?;
-        let parent_span_id = optional_hex_id::<8>("parent_span_id", &span.parent_span_id)?;
+        let trace_id = hex_id::<16>("trace_id", span.trace_id)?;
+        let span_id = hex_id::<8>("span_id", span.span_id)?;
+        let parent_span_id = optional_hex_id::<8>("parent_span_id", span.parent_span_id)?;
         self.trace_id.append_value(trace_id.as_str());
         self.span_id.append_value(span_id.as_str());
         self.parent_span_id
@@ -244,7 +242,7 @@ impl TraceBuilders {
         if span.trace_state.is_empty() {
             self.trace_state.append_null();
         } else {
-            self.trace_state.append_value(&span.trace_state);
+            self.trace_state.append_value(span.trace_state);
         }
 
         self.service_name.append_value(&origin.service_name);
@@ -258,19 +256,14 @@ impl TraceBuilders {
                 "span name is empty; every span must have a name describing the operation".into(),
             ));
         }
-        self.span_name.append_value(&span.name);
+        self.span_name.append_value(span.name);
         self.span_kind.append_value(span.kind);
 
-        let (code, message) = span
-            .status
-            .as_ref()
-            .map(|s| (s.code, s.message.clone()))
-            .unwrap_or((0, String::new()));
-        self.status_code.append_value(code);
-        if message.is_empty() {
+        self.status_code.append_value(span.status_code);
+        if span.status_message.is_empty() {
             self.status_message.append_null();
         } else {
-            self.status_message.append_value(&message);
+            self.status_message.append_value(span.status_message);
         }
 
         self.resource_attributes
@@ -282,10 +275,10 @@ impl TraceBuilders {
         match &mut self.values {
             None => self
                 .span_attributes
-                .append_value(attrs_to_json(&span.attributes)),
+                .append_value(Attributes::new(span.attributes).to_json()),
             Some(values) => {
                 let (inline, refs) = values
-                    .split(&span.attributes, nanos_to_micros(start))
+                    .split(span.attributes, nanos_to_micros(start))
                     .map_err(DecodeError::Json)?;
                 self.span_attributes.append_value(inline);
                 self.span_attribute_refs.append_option(refs);
@@ -304,10 +297,6 @@ impl TraceBuilders {
         self.flags.append_value(span.flags as i32);
 
         Ok(())
-    }
-
-    pub(crate) fn finish(self) -> Result<RecordBatch, ArrowError> {
-        self.finish_with_values().map(|(spans, _)| spans)
     }
 
     fn finish_with_values(mut self) -> Result<(RecordBatch, Option<RecordBatch>), ArrowError> {
@@ -357,17 +346,9 @@ fn with_refs_column(schema: Schema) -> Schema {
     Schema::new(fields)
 }
 
-impl Default for TraceBuilders {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub fn transform_traces(bytes: &[u8], format: InputFormat) -> Result<RecordBatch, DecodeError> {
-    match format {
-        InputFormat::Protobuf => decode_traces_protobuf(bytes),
-        InputFormat::Json => decode_traces_json(bytes),
-    }
+    let (spans, _) = decode_traces(bytes, format, false)?.finish_with_values()?;
+    Ok(spans)
 }
 
 pub fn transform_logs(
@@ -387,19 +368,37 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
     }
 }
 
-fn decode_traces_protobuf(bytes: &[u8]) -> Result<RecordBatch, DecodeError> {
-    use crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+fn decode_traces(
+    bytes: &[u8],
+    format: InputFormat,
+    split_values: bool,
+) -> Result<TraceBuilders, DecodeError> {
     use prost::Message;
 
-    let request = ExportTraceServiceRequest::decode(bytes)?;
-    decode_traces_request(request)
+    let request = match format {
+        InputFormat::Protobuf => match append_in_place(TraceBuilders::new(split_values), bytes) {
+            Ok(builders) => return Ok(builders),
+            Err(Refused) => Message::decode(bytes)?,
+        },
+        InputFormat::Json => serde_json::from_slice(bytes)?,
+    };
+    append_request(TraceBuilders::new(split_values), request)
 }
 
-fn decode_traces_json(bytes: &[u8]) -> Result<RecordBatch, DecodeError> {
-    use crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-
-    let request: ExportTraceServiceRequest = serde_json::from_slice(bytes)?;
-    decode_traces_request(request)
+/// Append every span without decoding the request into its own structs first. When this refuses a
+/// request, [`append_request`] decides whether to accept it and says what is wrong if not.
+fn append_in_place(mut builders: TraceBuilders, request: &[u8]) -> Result<TraceBuilders, Refused> {
+    for resource_spans in decode_request(request)? {
+        for scope_spans in resource_spans.scope_spans {
+            let origin = Origin::new(resource_spans.resource.as_ref(), scope_spans.scope.as_ref());
+            for span in scope_spans.spans {
+                builders
+                    .append_span(decode_span(span)?, &origin)
+                    .map_err(|_| Refused)?;
+            }
+        }
+    }
+    Ok(builders)
 }
 
 /// Spans with large attribute values moved to `values`; see [`crate::span_values`].
@@ -419,16 +418,7 @@ pub fn transform_traces_split(
     bytes: &[u8],
     format: InputFormat,
 ) -> Result<SplitTraces, DecodeError> {
-    use crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-    use prost::Message;
-
-    let request = match format {
-        InputFormat::Protobuf => ExportTraceServiceRequest::decode(bytes)?,
-        InputFormat::Json => serde_json::from_slice(bytes)?,
-    };
-    let mut builders = TraceBuilders::new();
-    builders.values = Some(SpanValueBuilders::default());
-    let builders = append_request(builders, request)?;
+    let builders = decode_traces(bytes, format, true)?;
     let clamped_spans = builders.clamped_spans;
     let (spans, values) = builders.finish_with_values()?;
     Ok(SplitTraces {
@@ -436,14 +426,6 @@ pub fn transform_traces_split(
         values: values.expect("split builders produce values"),
         clamped_spans,
     })
-}
-
-fn decode_traces_request(
-    request: crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest,
-) -> Result<RecordBatch, DecodeError> {
-    append_request(TraceBuilders::new(), request)?
-        .finish()
-        .map_err(|e| DecodeError::Parse(e.to_string()))
 }
 
 fn append_request(
@@ -455,7 +437,7 @@ fn append_request(
         for scope_spans in resource_spans.scope_spans {
             let origin = Origin::new(resource, scope_spans.scope.as_ref());
             for span in scope_spans.spans {
-                builders.append_span(&span, &origin)?;
+                builders.append_span(SpanRef::from(&span), &origin)?;
             }
         }
     }
@@ -812,7 +794,7 @@ fn extract_string_attr(
 }
 
 pub(crate) fn attrs_to_json(attrs: &[KeyValue]) -> String {
-    Attributes::new(attrs).to_json()
+    Attributes::of(attrs).to_json()
 }
 
 pub(crate) fn any_value_to_json(
@@ -858,7 +840,7 @@ fn events_to_json(events: &[crate::otel_proto::tonic::trace::v1::span::Event]) -
     let arr: Vec<Event<'_>> = events
         .iter()
         .map(|e| Event {
-            attributes: Attributes::new(&e.attributes),
+            attributes: Attributes::of(&e.attributes),
             name: &e.name,
             time_unix_nano: e.time_unix_nano,
         })
@@ -880,7 +862,7 @@ fn links_to_json(links: &[crate::otel_proto::tonic::trace::v1::span::Link]) -> S
     let arr: Vec<Link<'_>> = links
         .iter()
         .map(|l| Link {
-            attributes: Attributes::new(&l.attributes),
+            attributes: Attributes::of(&l.attributes),
             span_id: const_hex::encode(&l.span_id),
             trace_id: const_hex::encode(&l.trace_id),
             trace_state: &l.trace_state,
@@ -1729,6 +1711,151 @@ mod tests {
     use super::*;
     use crate::otel_proto::tonic::common::v1::{AnyValue, any_value::Value};
     use crate::otel_proto::tonic::trace::v1::span::Event;
+
+    /// A request with every span field, every kind of value, and unsorted and repeated keys.
+    fn full_request() -> Vec<u8> {
+        use crate::otel_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use crate::otel_proto::tonic::common::v1::{ArrayValue, KeyValueList};
+        use crate::otel_proto::tonic::trace::v1::{
+            ResourceSpans, ScopeSpans, Span, Status, span::Link,
+        };
+        use prost::Message;
+
+        let any = |value| AnyValue { value: Some(value) };
+        let kv = |key: &str, value| KeyValue {
+            key: key.into(),
+            value: Some(any(value)),
+            ..Default::default()
+        };
+        let text = |s: &str| Value::StringValue(s.into());
+        let list = KeyValueList {
+            values: vec![kv("y", text("é")), kv("x", Value::IntValue(-1))],
+        };
+        let array = ArrayValue {
+            values: vec![any(text("a")), any(Value::KvlistValue(list.clone()))],
+        };
+        let attributes = vec![
+            kv("s", text("q\"\n")),
+            kv("b", Value::BoolValue(true)),
+            kv("i", Value::IntValue(300)),
+            kv("d", Value::DoubleValue(0.1)),
+            kv("nan", Value::DoubleValue(f64::NAN)),
+            kv("bytes", Value::BytesValue(vec![1, 255])),
+            kv("array", Value::ArrayValue(array)),
+            kv("map", Value::KvlistValue(list)),
+            kv("index", Value::StringValueStrindex(-2)),
+            KeyValue {
+                key: "none".into(),
+                key_strindex: 3,
+                ..Default::default()
+            },
+            kv("s", text("last")),
+        ];
+        let span = Span {
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            parent_span_id: vec![3; 8],
+            trace_state: "k=v".into(),
+            name: "op".into(),
+            kind: 2,
+            start_time_unix_nano: 5_000,
+            end_time_unix_nano: 9_000,
+            dropped_attributes_count: 200,
+            events: vec![Event {
+                time_unix_nano: 6_000,
+                name: "e".into(),
+                attributes: attributes[..2].to_vec(),
+                ..Default::default()
+            }],
+            dropped_events_count: 2,
+            links: vec![Link {
+                trace_id: vec![4; 16],
+                span_id: vec![5; 8],
+                attributes: attributes[2..3].to_vec(),
+                ..Default::default()
+            }],
+            dropped_links_count: 3,
+            status: Some(Status {
+                message: "bad".into(),
+                code: 2,
+            }),
+            flags: 257,
+            attributes: attributes.clone(),
+        };
+        ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![kv("service.name", text("web"))],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    scope: Some(InstrumentationScope {
+                        name: "lib".into(),
+                        version: "1".into(),
+                        ..Default::default()
+                    }),
+                    spans: vec![span],
+                    schema_url: "u".into(),
+                }],
+                schema_url: "u".into(),
+            }],
+        }
+        .encode_to_vec()
+    }
+
+    type Batches = (RecordBatch, Option<RecordBatch>);
+
+    fn in_place(bytes: &[u8]) -> Option<Batches> {
+        let builders = append_in_place(TraceBuilders::new(true), bytes).ok()?;
+        Some(builders.finish_with_values().unwrap())
+    }
+
+    fn by_prost(bytes: &[u8]) -> Option<Batches> {
+        let request = prost::Message::decode(bytes).ok()?;
+        let builders = append_request(TraceBuilders::new(true), request).ok()?;
+        Some(builders.finish_with_values().unwrap())
+    }
+
+    #[test]
+    fn a_full_request_is_decoded_in_place_as_prost_decodes_it() {
+        let request = full_request();
+        assert!(in_place(&request).is_some());
+        assert_eq!(in_place(&request), by_prost(&request));
+    }
+
+    /// Cut the request at every byte, and flip every bit of it: whatever decoding in place
+    /// accepts, prost accepts too, with the same result.
+    #[test]
+    fn a_damaged_request_is_never_decoded_differently_in_place() {
+        let request = full_request();
+        let cut = (0..request.len()).map(|len| request[..len].to_vec());
+        let flipped = (0..request.len() * 8).map(|bit| {
+            let mut request = request.clone();
+            request[bit / 8] ^= 1 << (bit % 8);
+            request
+        });
+        let mut accepted = 0;
+        for damaged in cut.chain(flipped) {
+            if let Some(batches) = in_place(&damaged) {
+                accepted += 1;
+                assert_eq!(Some(batches), by_prost(&damaged), "{damaged:?}");
+            }
+        }
+        assert!(accepted > request.len(), "{accepted}");
+    }
+
+    /// A `ResourceSpans` that names its resource twice: prost merges the two.
+    #[test]
+    fn a_request_left_to_prost_still_decodes() {
+        let request = full_request();
+        let twice = [0x0a, 4, 0x0a, 0, 0x0a, 0];
+        let merged = [&request[..], &twice].concat();
+        assert_eq!(in_place(&merged), None);
+        assert_eq!(
+            transform_traces(&merged, InputFormat::Protobuf).unwrap(),
+            transform_traces(&request, InputFormat::Protobuf).unwrap()
+        );
+    }
 
     #[test]
     fn an_id_is_stored_only_if_its_type_accepts_it() {

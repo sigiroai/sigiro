@@ -19,6 +19,8 @@ mod profiles;
 pub use profiles::transform_otlp_profiles;
 pub mod query_policy;
 pub mod span_values;
+mod spans;
+mod wire;
 pub use query_policy::ALLOWED_TABLES;
 mod proto;
 

@@ -23,8 +23,7 @@ use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use crate::attributes::{Attributes, Json, has_json};
-use crate::otel_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
+use crate::attributes::{Attributes, ValueRef};
 
 /// Values whose JSON encoding is at least this many bytes are stored apart.
 pub const LARGE_VALUE_BYTES: usize = 1024;
@@ -51,22 +50,17 @@ pub fn span_values_schema() -> Schema {
 }
 
 /// The value's JSON encoding if it is at least [`LARGE_VALUE_BYTES`] long.
-fn large_json(value: Option<&AnyValue>) -> Result<Option<String>, serde_json::Error> {
+fn large_json(value: &ValueRef<'_>) -> Option<String> {
     /// The most bytes JSON needs for one byte of text, as in `\u001f`.
     const LONGEST_ESCAPE: usize = 6;
-    let Some(value) = value.filter(|value| has_json(value)) else {
-        return Ok(None);
-    };
-    let json = match &value.value {
-        Some(Value::StringValue(s)) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => {
-            json_text(s)
+    let json = match value {
+        ValueRef::Str(s) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => json_text(s),
+        ValueRef::Nested(_) | ValueRef::Owned(_) | ValueRef::Bytes(_) => {
+            serde_json::to_string(value).ok()?
         }
-        Some(Value::ArrayValue(_) | Value::KvlistValue(_) | Value::BytesValue(_)) => {
-            serde_json::to_string(&Json(value))?
-        }
-        _ => return Ok(None),
+        _ => return None,
     };
-    Ok((json.len() >= LARGE_VALUE_BYTES).then_some(json))
+    (json.len() >= LARGE_VALUE_BYTES).then_some(json)
 }
 
 /// `text` as a JSON string, the same as `serde_json` writes it. Prompts are long and mostly plain,
@@ -134,28 +128,27 @@ impl SpanValueBuilders {
     /// is large, the `{"key": "<hash>"}` refs object.
     pub(crate) fn split(
         &mut self,
-        attrs: &[KeyValue],
+        mut attrs: Vec<(&str, ValueRef<'_>)>,
         timestamp_us: i64,
     ) -> Result<(String, Option<String>), serde_json::Error> {
-        let mut inline = Vec::with_capacity(attrs.len());
         let mut refs = Map::new();
-        for kv in attrs {
-            let Some(json) = large_json(kv.value.as_ref())? else {
-                inline.push(kv);
-                continue;
+        attrs.retain(|(key, value)| {
+            let Some(json) = large_json(value) else {
+                return true;
             };
             let hash = value_hash(&json);
             self.timestamp.append_value(day_end_us(timestamp_us));
             self.hash.append_value(&hash);
             self.value.append_value(&json);
-            refs.insert(kv.key.clone(), JsonValue::String(hash));
-        }
+            refs.insert((*key).to_owned(), JsonValue::String(hash));
+            false
+        });
         let refs = if refs.is_empty() {
             None
         } else {
             Some(serde_json::to_string(&refs)?)
         };
-        Ok((serde_json::to_string(&Attributes::new(inline))?, refs))
+        Ok((Attributes::new(attrs).to_json(), refs))
     }
 
     pub(crate) fn finish(mut self) -> Result<RecordBatch, ArrowError> {
@@ -191,14 +184,8 @@ pub fn merge_span_values<'a>(
 mod tests {
     use super::*;
 
-    fn kv(key: &str, value: &str) -> KeyValue {
-        KeyValue {
-            key: key.into(),
-            value: Some(AnyValue {
-                value: Some(Value::StringValue(value.into())),
-            }),
-            ..Default::default()
-        }
+    fn kv<'a>(key: &'a str, value: &'a str) -> (&'a str, ValueRef<'a>) {
+        (key, ValueRef::Str(value))
     }
 
     #[test]
@@ -216,7 +203,7 @@ mod tests {
         let big = "x".repeat(LARGE_VALUE_BYTES);
         let attrs = [kv("small", "a"), kv("input.value", &big), kv("copy", &big)];
         let mut builders = SpanValueBuilders::default();
-        let (inline, refs) = builders.split(&attrs, 5).unwrap();
+        let (inline, refs) = builders.split(attrs.into(), 5).unwrap();
         assert_eq!(inline, r#"{"small":"a"}"#);
         let refs = refs.unwrap();
         let values = builders.finish().unwrap();
@@ -263,7 +250,7 @@ mod tests {
             (quotes(LARGE_VALUE_BYTES / 2 - 1), true),
         ] {
             let mut builders = SpanValueBuilders::default();
-            let (_, refs) = builders.split(&[kv("k", &text)], 0).unwrap();
+            let (_, refs) = builders.split(vec![kv("k", &text)], 0).unwrap();
             assert_eq!(refs.is_some(), large, "{} bytes", text.len());
         }
     }
@@ -271,7 +258,7 @@ mod tests {
     #[test]
     fn split_without_large_values_has_no_refs_or_rows() {
         let mut builders = SpanValueBuilders::default();
-        let (inline, refs) = builders.split(&[kv("k", "v")], 0).unwrap();
+        let (inline, refs) = builders.split(vec![kv("k", "v")], 0).unwrap();
         assert_eq!((inline.as_str(), refs), (r#"{"k":"v"}"#, None));
         assert_eq!(builders.finish().unwrap().num_rows(), 0);
     }
