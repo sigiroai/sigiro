@@ -11,6 +11,7 @@ use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 
+mod attributes;
 mod otel_proto;
 pub mod otlp;
 pub mod profile_export;

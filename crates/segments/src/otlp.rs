@@ -8,6 +8,11 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use serde_json::Value as JsonValue;
 
+use crate::attributes::Attributes;
+use crate::otel_proto::tonic::{
+    common::v1::{InstrumentationScope, KeyValue},
+    resource::v1::Resource,
+};
 use crate::span_values::SpanValueBuilders;
 use crate::{SpanId, TraceId, timestamp_builder, timestamp_field};
 
@@ -84,6 +89,31 @@ impl SkippedMetrics {
     }
 }
 
+/// The columns every row of one resource and scope shares, encoded once.
+struct Origin {
+    service_name: String,
+    service_namespace: Option<String>,
+    service_instance_id: Option<String>,
+    resource_attributes: String,
+    scope_name: Option<String>,
+    scope_version: Option<String>,
+    scope_attributes: String,
+}
+
+impl Origin {
+    fn new(resource: Option<&Resource>, scope: Option<&InstrumentationScope>) -> Self {
+        Self {
+            service_name: service_name_or_unknown(resource),
+            service_namespace: extract_string_attr(resource, "service.namespace"),
+            service_instance_id: extract_string_attr(resource, "service.instance.id"),
+            resource_attributes: attrs_to_json(resource.map_or(&[], |r| &r.attributes)),
+            scope_name: scope.map(|s| s.name.clone()),
+            scope_version: scope.map(|s| s.version.clone()),
+            scope_attributes: attrs_to_json(scope.map_or(&[], |s| &s.attributes)),
+        }
+    }
+}
+
 pub struct TraceBuilders {
     timestamp: TimestampMicrosecondBuilder,
     end_timestamp: TimestampMicrosecondBuilder,
@@ -152,11 +182,10 @@ impl TraceBuilders {
         }
     }
 
-    pub(crate) fn append_span(
+    fn append_span(
         &mut self,
         span: &crate::otel_proto::tonic::trace::v1::Span,
-        resource: Option<&crate::otel_proto::tonic::resource::v1::Resource>,
-        scope: Option<&crate::otel_proto::tonic::common::v1::InstrumentationScope>,
+        origin: &Origin,
     ) -> Result<(), DecodeError> {
         let start = i64::try_from(span.start_time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
@@ -204,12 +233,11 @@ impl TraceBuilders {
             self.trace_state.append_value(&span.trace_state);
         }
 
-        let service_name = service_name_or_unknown(resource);
-        self.service_name.append_value(&service_name);
+        self.service_name.append_value(&origin.service_name);
         self.service_namespace
-            .append_option(extract_string_attr(resource, "service.namespace"));
+            .append_option(origin.service_namespace.as_deref());
         self.service_instance_id
-            .append_option(extract_string_attr(resource, "service.instance.id"));
+            .append_option(origin.service_instance_id.as_deref());
 
         if span.name.is_empty() {
             return Err(DecodeError::Parse(
@@ -231,16 +259,12 @@ impl TraceBuilders {
             self.status_message.append_value(&message);
         }
 
-        self.resource_attributes.append_value(attrs_to_json(
-            resource.map(|r| &r.attributes[..]).unwrap_or(&[]),
-        ));
-        self.scope_name
-            .append_option(scope.map(|s| s.name.as_str()));
+        self.resource_attributes
+            .append_value(&origin.resource_attributes);
+        self.scope_name.append_option(origin.scope_name.as_deref());
         self.scope_version
-            .append_option(scope.map(|s| s.version.as_str()));
-        self.scope_attributes.append_value(attrs_to_json(
-            scope.map(|s| &s.attributes[..]).unwrap_or(&[]),
-        ));
+            .append_option(origin.scope_version.as_deref());
+        self.scope_attributes.append_value(&origin.scope_attributes);
         match &mut self.values {
             None => self
                 .span_attributes
@@ -415,9 +439,9 @@ fn append_request(
     for resource_spans in request.resource_spans {
         let resource = resource_spans.resource.as_ref();
         for scope_spans in resource_spans.scope_spans {
-            let scope = scope_spans.scope.as_ref();
+            let origin = Origin::new(resource, scope_spans.scope.as_ref());
             for span in scope_spans.spans {
-                builders.append_span(&span, resource, scope)?;
+                builders.append_span(&span, &origin)?;
             }
         }
     }
@@ -448,9 +472,9 @@ fn decode_logs_request(
     for resource_logs in request.resource_logs {
         let resource = resource_logs.resource.as_ref();
         for scope_logs in resource_logs.scope_logs {
-            let scope = scope_logs.scope.as_ref();
+            let origin = Origin::new(resource, scope_logs.scope.as_ref());
             for log in scope_logs.log_records {
-                if let Err(e) = builders.append_log(&log, resource, scope) {
+                if let Err(e) = builders.append_log(&log, &origin) {
                     rejected += 1;
                     tracing::debug!("skipping unusable log record: {e}");
                 }
@@ -494,14 +518,13 @@ fn decode_metrics_request(
     for resource_metrics in request.resource_metrics {
         let resource = resource_metrics.resource.as_ref();
         for scope_metrics in resource_metrics.scope_metrics {
-            let scope = scope_metrics.scope.as_ref();
+            let origin = Origin::new(resource, scope_metrics.scope.as_ref());
             for metric in scope_metrics.metrics {
                 let ctx = MetricContext {
                     name: &metric.name,
                     description: &metric.description,
                     unit: &metric.unit,
-                    resource,
-                    scope,
+                    origin: &origin,
                 };
 
                 match metric.data {
@@ -774,19 +797,8 @@ fn extract_string_attr(
     })
 }
 
-pub(crate) fn attrs_to_json(attrs: &[crate::otel_proto::tonic::common::v1::KeyValue]) -> String {
-    if attrs.is_empty() {
-        return "{}".to_string();
-    }
-    let mut map = serde_json::Map::new();
-    for kv in attrs {
-        if let Some(val) = &kv.value
-            && let Some(json_val) = any_value_to_json(val)
-        {
-            map.insert(kv.key.clone(), json_val);
-        }
-    }
-    serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
+pub(crate) fn attrs_to_json(attrs: &[KeyValue]) -> String {
+    Attributes::new(attrs).to_json()
 }
 
 pub(crate) fn any_value_to_json(
@@ -823,15 +835,18 @@ fn events_to_json(events: &[crate::otel_proto::tonic::trace::v1::span::Event]) -
     if events.is_empty() {
         return "[]".to_string();
     }
-    let arr: Vec<JsonValue> = events
+    #[derive(serde::Serialize)]
+    struct Event<'a> {
+        attributes: Attributes<'a>,
+        name: &'a str,
+        time_unix_nano: u64,
+    }
+    let arr: Vec<Event<'_>> = events
         .iter()
-        .map(|e| {
-            serde_json::json!({
-                "time_unix_nano": e.time_unix_nano,
-                "name": e.name,
-                "attributes": serde_json::from_str::<JsonValue>(&attrs_to_json(&e.attributes))
-                    .unwrap_or(JsonValue::Object(serde_json::Map::new())),
-            })
+        .map(|e| Event {
+            attributes: Attributes::new(&e.attributes),
+            name: &e.name,
+            time_unix_nano: e.time_unix_nano,
         })
         .collect();
     serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
@@ -841,16 +856,20 @@ fn links_to_json(links: &[crate::otel_proto::tonic::trace::v1::span::Link]) -> S
     if links.is_empty() {
         return "[]".to_string();
     }
-    let arr: Vec<JsonValue> = links
+    #[derive(serde::Serialize)]
+    struct Link<'a> {
+        attributes: Attributes<'a>,
+        span_id: String,
+        trace_id: String,
+        trace_state: &'a str,
+    }
+    let arr: Vec<Link<'_>> = links
         .iter()
-        .map(|l| {
-            serde_json::json!({
-                "trace_id": hex::encode(&l.trace_id),
-                "span_id": hex::encode(&l.span_id),
-                "trace_state": l.trace_state,
-                "attributes": serde_json::from_str::<JsonValue>(&attrs_to_json(&l.attributes))
-                    .unwrap_or(JsonValue::Object(serde_json::Map::new())),
-            })
+        .map(|l| Link {
+            attributes: Attributes::new(&l.attributes),
+            span_id: hex::encode(&l.span_id),
+            trace_id: hex::encode(&l.trace_id),
+            trace_state: &l.trace_state,
         })
         .collect();
     serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
@@ -946,11 +965,10 @@ impl LogBuilders {
         }
     }
 
-    pub(crate) fn append_log(
+    fn append_log(
         &mut self,
         log: &crate::otel_proto::tonic::logs::v1::LogRecord,
-        resource: Option<&crate::otel_proto::tonic::resource::v1::Resource>,
-        scope: Option<&crate::otel_proto::tonic::common::v1::InstrumentationScope>,
+        origin: &Origin,
     ) -> Result<(), DecodeError> {
         let time = i64::try_from(log.time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
@@ -969,8 +987,6 @@ impl LogBuilders {
         } else {
             time
         };
-
-        let service_name = service_name_or_unknown(resource);
 
         let trace_id = if log.trace_id.is_empty() {
             None
@@ -998,11 +1014,11 @@ impl LogBuilders {
             .append_option(span_id.as_ref().map(AsRef::as_ref));
 
         self.event_name.append_value(&log.event_name);
-        self.service_name.append_value(&service_name);
+        self.service_name.append_value(&origin.service_name);
         self.service_namespace
-            .append_option(extract_string_attr(resource, "service.namespace"));
+            .append_option(origin.service_namespace.as_deref());
         self.service_instance_id
-            .append_option(extract_string_attr(resource, "service.instance.id"));
+            .append_option(origin.service_instance_id.as_deref());
 
         self.severity_number.append_value(log.severity_number);
         if log.severity_text.is_empty() {
@@ -1017,16 +1033,12 @@ impl LogBuilders {
         };
         self.body.append_value(&body_str);
 
-        self.resource_attributes.append_value(attrs_to_json(
-            resource.map(|r| &r.attributes[..]).unwrap_or(&[]),
-        ));
-        self.scope_name
-            .append_option(scope.map(|s| s.name.as_str()));
+        self.resource_attributes
+            .append_value(&origin.resource_attributes);
+        self.scope_name.append_option(origin.scope_name.as_deref());
         self.scope_version
-            .append_option(scope.map(|s| s.version.as_str()));
-        self.scope_attributes.append_value(attrs_to_json(
-            scope.map(|s| &s.attributes[..]).unwrap_or(&[]),
-        ));
+            .append_option(origin.scope_version.as_deref());
+        self.scope_attributes.append_value(&origin.scope_attributes);
         self.log_attributes
             .append_value(attrs_to_json(&log.attributes));
 
@@ -1082,8 +1094,7 @@ struct MetricContext<'a> {
     name: &'a str,
     description: &'a str,
     unit: &'a str,
-    resource: Option<&'a crate::otel_proto::tonic::resource::v1::Resource>,
-    scope: Option<&'a crate::otel_proto::tonic::common::v1::InstrumentationScope>,
+    origin: &'a Origin,
 }
 
 struct GaugeBuilders {
@@ -1165,23 +1176,18 @@ impl GaugeBuilders {
         self.metric_unit.append_value(ctx.unit);
         self.value.append_value(val);
 
-        self.service_name
-            .append_value(service_name_or_unknown(ctx.resource));
+        let origin = ctx.origin;
+        self.service_name.append_value(&origin.service_name);
         self.service_namespace
-            .append_option(extract_string_attr(ctx.resource, "service.namespace"));
+            .append_option(origin.service_namespace.as_deref());
         self.service_instance_id
-            .append_option(extract_string_attr(ctx.resource, "service.instance.id"));
-
-        self.resource_attributes.append_value(attrs_to_json(
-            ctx.resource.map(|r| &r.attributes[..]).unwrap_or(&[]),
-        ));
-        self.scope_name
-            .append_option(ctx.scope.map(|s| s.name.as_str()));
+            .append_option(origin.service_instance_id.as_deref());
+        self.resource_attributes
+            .append_value(&origin.resource_attributes);
+        self.scope_name.append_option(origin.scope_name.as_deref());
         self.scope_version
-            .append_option(ctx.scope.map(|s| s.version.as_str()));
-        self.scope_attributes.append_value(attrs_to_json(
-            ctx.scope.map(|s| &s.attributes[..]).unwrap_or(&[]),
-        ));
+            .append_option(origin.scope_version.as_deref());
+        self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
             .append_value(attrs_to_json(&point.attributes));
         self.flags.append_value(point.flags as i32);
@@ -1304,23 +1310,18 @@ impl SumBuilders {
         self.metric_unit.append_value(ctx.unit);
         self.value.append_value(val);
 
-        self.service_name
-            .append_value(service_name_or_unknown(ctx.resource));
+        let origin = ctx.origin;
+        self.service_name.append_value(&origin.service_name);
         self.service_namespace
-            .append_option(extract_string_attr(ctx.resource, "service.namespace"));
+            .append_option(origin.service_namespace.as_deref());
         self.service_instance_id
-            .append_option(extract_string_attr(ctx.resource, "service.instance.id"));
-
-        self.resource_attributes.append_value(attrs_to_json(
-            ctx.resource.map(|r| &r.attributes[..]).unwrap_or(&[]),
-        ));
-        self.scope_name
-            .append_option(ctx.scope.map(|s| s.name.as_str()));
+            .append_option(origin.service_instance_id.as_deref());
+        self.resource_attributes
+            .append_value(&origin.resource_attributes);
+        self.scope_name.append_option(origin.scope_name.as_deref());
         self.scope_version
-            .append_option(ctx.scope.map(|s| s.version.as_str()));
-        self.scope_attributes.append_value(attrs_to_json(
-            ctx.scope.map(|s| &s.attributes[..]).unwrap_or(&[]),
-        ));
+            .append_option(origin.scope_version.as_deref());
+        self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
             .append_value(attrs_to_json(&point.attributes));
         self.flags.append_value(point.flags as i32);
@@ -1464,23 +1465,18 @@ impl HistogramBuilders {
             serde_json::to_string(&point.explicit_bounds).unwrap_or_else(|_| "[]".into()),
         );
 
-        self.service_name
-            .append_value(service_name_or_unknown(ctx.resource));
+        let origin = ctx.origin;
+        self.service_name.append_value(&origin.service_name);
         self.service_namespace
-            .append_option(extract_string_attr(ctx.resource, "service.namespace"));
+            .append_option(origin.service_namespace.as_deref());
         self.service_instance_id
-            .append_option(extract_string_attr(ctx.resource, "service.instance.id"));
-
-        self.resource_attributes.append_value(attrs_to_json(
-            ctx.resource.map(|r| &r.attributes[..]).unwrap_or(&[]),
-        ));
-        self.scope_name
-            .append_option(ctx.scope.map(|s| s.name.as_str()));
+            .append_option(origin.service_instance_id.as_deref());
+        self.resource_attributes
+            .append_value(&origin.resource_attributes);
+        self.scope_name.append_option(origin.scope_name.as_deref());
         self.scope_version
-            .append_option(ctx.scope.map(|s| s.version.as_str()));
-        self.scope_attributes.append_value(attrs_to_json(
-            ctx.scope.map(|s| &s.attributes[..]).unwrap_or(&[]),
-        ));
+            .append_option(origin.scope_version.as_deref());
+        self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
             .append_value(attrs_to_json(&point.attributes));
         self.flags.append_value(point.flags as i32);
@@ -1654,23 +1650,18 @@ impl ExpHistogramBuilders {
             self.negative_bucket_counts.append_value("[]");
         }
 
-        self.service_name
-            .append_value(service_name_or_unknown(ctx.resource));
+        let origin = ctx.origin;
+        self.service_name.append_value(&origin.service_name);
         self.service_namespace
-            .append_option(extract_string_attr(ctx.resource, "service.namespace"));
+            .append_option(origin.service_namespace.as_deref());
         self.service_instance_id
-            .append_option(extract_string_attr(ctx.resource, "service.instance.id"));
-
-        self.resource_attributes.append_value(attrs_to_json(
-            ctx.resource.map(|r| &r.attributes[..]).unwrap_or(&[]),
-        ));
-        self.scope_name
-            .append_option(ctx.scope.map(|s| s.name.as_str()));
+            .append_option(origin.service_instance_id.as_deref());
+        self.resource_attributes
+            .append_value(&origin.resource_attributes);
+        self.scope_name.append_option(origin.scope_name.as_deref());
         self.scope_version
-            .append_option(ctx.scope.map(|s| s.version.as_str()));
-        self.scope_attributes.append_value(attrs_to_json(
-            ctx.scope.map(|s| &s.attributes[..]).unwrap_or(&[]),
-        ));
+            .append_option(origin.scope_version.as_deref());
+        self.scope_attributes.append_value(&origin.scope_attributes);
         self.metric_attributes
             .append_value(attrs_to_json(&point.attributes));
         self.flags.append_value(point.flags as i32);
@@ -1730,5 +1721,33 @@ pub(crate) fn table_schema(table: crate::Table) -> Option<Schema> {
         Table::MetricsHistogram => Some(histogram_schema()),
         Table::MetricsExpHistogram => Some(exp_histogram_schema()),
         Table::Profiles => Some(crate::profiles::profile_schema().as_ref().clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otel_proto::tonic::common::v1::{AnyValue, any_value::Value};
+    use crate::otel_proto::tonic::trace::v1::span::Event;
+
+    /// `serde_json` parses this number one digit off, so it must not be read back from text.
+    #[test]
+    fn event_attributes_keep_floats_exactly() {
+        let event = Event {
+            time_unix_nano: u64::MAX,
+            name: "e".into(),
+            attributes: vec![KeyValue {
+                key: "k".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::DoubleValue(0.10000023841857911)),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            events_to_json(&[event]),
+            r#"[{"attributes":{"k":0.10000023841857911},"name":"e","time_unix_nano":18446744073709551615}]"#
+        );
     }
 }

@@ -23,8 +23,8 @@ use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use crate::otel_proto::tonic::common::v1::KeyValue;
-use crate::otlp::any_value_to_json;
+use crate::attributes::{Attributes, Json, has_json};
+use crate::otel_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
 
 /// Values whose JSON encoding is at least this many bytes are stored apart.
 pub const LARGE_VALUE_BYTES: usize = 1024;
@@ -50,6 +50,25 @@ pub fn span_values_schema() -> Schema {
     ])
 }
 
+/// The value's JSON encoding if it is at least [`LARGE_VALUE_BYTES`] long.
+fn large_json(value: Option<&AnyValue>) -> Result<Option<String>, serde_json::Error> {
+    /// The most bytes JSON needs for one byte of text, as in `\u001f`.
+    const LONGEST_ESCAPE: usize = 6;
+    let Some(value) = value.filter(|value| has_json(value)) else {
+        return Ok(None);
+    };
+    let may_be_large = match &value.value {
+        Some(Value::StringValue(s)) => s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES,
+        Some(Value::ArrayValue(_) | Value::KvlistValue(_) | Value::BytesValue(_)) => true,
+        _ => false,
+    };
+    if !may_be_large {
+        return Ok(None);
+    }
+    let json = serde_json::to_string(&Json(value))?;
+    Ok((json.len() >= LARGE_VALUE_BYTES).then_some(json))
+}
+
 /// Rows for `sigiro_span_values`, one per large value occurrence. The writer
 /// drops the ones it already stored.
 #[derive(Default)]
@@ -67,17 +86,13 @@ impl SpanValueBuilders {
         attrs: &[KeyValue],
         timestamp_us: i64,
     ) -> Result<(String, Option<String>), serde_json::Error> {
-        let mut inline = Map::new();
+        let mut inline = Vec::with_capacity(attrs.len());
         let mut refs = Map::new();
         for kv in attrs {
-            let Some(value) = kv.value.as_ref().and_then(any_value_to_json) else {
+            let Some(json) = large_json(kv.value.as_ref())? else {
+                inline.push(kv);
                 continue;
             };
-            let json = serde_json::to_string(&value)?;
-            if json.len() < LARGE_VALUE_BYTES {
-                inline.insert(kv.key.clone(), value);
-                continue;
-            }
             let hash = value_hash(&json);
             self.timestamp.append_value(day_end_us(timestamp_us));
             self.hash.append_value(&hash);
@@ -89,7 +104,7 @@ impl SpanValueBuilders {
         } else {
             Some(serde_json::to_string(&refs)?)
         };
-        Ok((serde_json::to_string(&inline)?, refs))
+        Ok((serde_json::to_string(&Attributes::new(inline))?, refs))
     }
 
     pub(crate) fn finish(mut self) -> Result<RecordBatch, ArrowError> {
@@ -124,7 +139,6 @@ pub fn merge_span_values<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::otel_proto::tonic::common::v1::{AnyValue, any_value::Value};
 
     fn kv(key: &str, value: &str) -> KeyValue {
         KeyValue {
@@ -169,6 +183,22 @@ mod tests {
         expected.insert("input.value".into(), big.clone().into());
         expected.insert("copy".into(), big.into());
         assert_eq!(merged.unwrap(), serde_json::to_string(&expected).unwrap());
+    }
+
+    /// A value moves out by the length of its JSON, not of its text.
+    #[test]
+    fn a_value_is_large_by_its_encoded_length() {
+        let quotes = |n| "\"".repeat(n);
+        for (text, large) in [
+            ("x".repeat(LARGE_VALUE_BYTES - 3), false),
+            ("x".repeat(LARGE_VALUE_BYTES - 2), true),
+            (quotes(LARGE_VALUE_BYTES / 2 - 2), false),
+            (quotes(LARGE_VALUE_BYTES / 2 - 1), true),
+        ] {
+            let mut builders = SpanValueBuilders::default();
+            let (_, refs) = builders.split(&[kv("k", &text)], 0).unwrap();
+            assert_eq!(refs.is_some(), large, "{} bytes", text.len());
+        }
     }
 
     #[test]
