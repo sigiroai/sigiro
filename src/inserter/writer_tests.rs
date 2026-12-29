@@ -49,6 +49,25 @@ fn router(pool: &Arc<ProjectPool>, idle: Duration) -> MsgRouter {
     )
 }
 
+/// Rows of one resource share its text while they wait, but each is a full row to DuckDB, so a
+/// group commit must not count the shared text once.
+#[test]
+fn shared_text_is_held_once_and_written_for_every_row() {
+    let bodies = vec!["x"; 1000];
+    let service = "a service name too long to fit inside a view";
+    let IngestMsg::Logs { batch, .. } = logs("p", &bodies) else {
+        unreachable!("logs() makes logs")
+    };
+    let index = batch.schema().index_of("service_name").unwrap();
+    let named = arrow::array::StringViewArray::from(vec![service]);
+    let rows = arrow::array::UInt32Array::from(vec![0; bodies.len()]);
+    let column = arrow::compute::take(&named, &rows, None).unwrap();
+
+    assert_eq!(column.data_type(), batch.schema().field(index).data_type());
+    assert_eq!(held_bytes(&column), bodies.len() * 16 + service.len());
+    assert_eq!(written_bytes(&column), bodies.len() * service.len());
+}
+
 fn stored_logs(pool: &ProjectPool, project: &str) -> i64 {
     let readers = pool.create_project(project).unwrap();
     let reader = readers.get().unwrap();

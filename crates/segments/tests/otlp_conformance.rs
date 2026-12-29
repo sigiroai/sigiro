@@ -2,20 +2,17 @@
 //! server decodes them. Each case names the issue it guards. A valid item must
 //! never be lost because another item in the same request is odd.
 
-use arrow::array::{Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use arrow::array::{Array, AsArray, Int64Array, StringArray, TimestampMicrosecondArray};
 use arrow::record_batch::RecordBatch;
 use sigiro_segments::{InputFormat, transform_logs, transform_metrics, transform_traces_split};
 
 const TIME_NS: &str = "1700000000000000000";
 
 fn strings(batch: &RecordBatch, name: &str) -> Vec<String> {
-    let column = batch
-        .column(batch.schema().index_of(name).unwrap())
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    (0..column.len())
-        .map(|row| column.value(row).to_owned())
+    let column = batch.column_by_name(name).unwrap();
+    let text = column.as_string_view();
+    (0..text.len())
+        .map(|row| text.value(row).to_owned())
         .collect()
 }
 

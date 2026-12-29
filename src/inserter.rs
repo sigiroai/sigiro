@@ -32,7 +32,7 @@
 //! still running at the deadline is interrupted and reported.
 
 use anyhow::{Context, Result};
-use arrow::array::{Array, StringArray, UInt64Array};
+use arrow::array::{Array, AsArray, StringArray, UInt64Array};
 use arrow::record_batch::RecordBatch;
 use dashmap::DashMap;
 use duckdb::Connection;
@@ -220,7 +220,8 @@ const REQUEST_KEY_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 struct Job {
     msg: IngestMsg,
     request: Option<RequestKey>,
-    bytes: usize,
+    /// See [`written_bytes`].
+    written_bytes: usize,
     ack: oneshot::Sender<Result<(), String>>,
     _permit: QueuePermit,
 }
@@ -616,11 +617,12 @@ impl MsgRouter {
         }
         let project_id = msg.project_id().to_string();
 
-        let bytes = msg_byte_size(&msg);
+        let queued_bytes = msg_bytes(&msg, held_bytes);
+        let written_bytes = msg_bytes(&msg, written_bytes);
         let handle = self.writer(&project_id).await?;
         let permit = self
             .budget
-            .acquire(&handle.project_budget, bytes, QUEUE_WAIT)
+            .acquire(&handle.project_budget, queued_bytes, QUEUE_WAIT)
             .await
             .ok_or_else(|| RouterError::QueueFull {
                 project_id: project_id.clone(),
@@ -629,7 +631,7 @@ impl MsgRouter {
         let job = Box::new(Job {
             msg,
             request,
-            bytes,
+            written_bytes,
             ack,
             _permit: permit,
         });
@@ -900,12 +902,12 @@ impl Writer {
         match command {
             WriterCommand::Ingest(job) => {
                 let mut group = vec![*job];
-                let mut bytes = group[0].bytes;
+                let mut bytes = group[0].written_bytes;
                 let mut next = None;
                 while bytes < GROUP_COMMIT_BYTES {
                     match rx.try_recv() {
                         Ok(WriterCommand::Ingest(job)) => {
-                            bytes += job.bytes;
+                            bytes += job.written_bytes;
                             group.push(*job);
                         }
                         Ok(other) => {
@@ -1679,28 +1681,22 @@ fn append_batches(conn: &Connection, table: &str, batches: &[RecordBatch]) -> Re
         .with_context(|| format!("failed to flush {table} appender"))
 }
 
-/// Approximate decoded size of an ingest request.
-fn msg_byte_size(msg: &IngestMsg) -> usize {
+/// The size of an ingest request, as `measure` sizes its columns.
+fn msg_bytes(msg: &IngestMsg, measure: fn(&dyn Array) -> usize) -> usize {
+    let batch_bytes = |batch: &RecordBatch| -> usize {
+        batch.columns().iter().map(|c| measure(c.as_ref())).sum()
+    };
     match msg {
-        IngestMsg::Traces { batch, values, .. } => batch_byte_size(batch) + batch_byte_size(values),
-        IngestMsg::Logs { batch, .. } | IngestMsg::Profiles { batch, .. } => batch_byte_size(batch),
+        IngestMsg::Traces { batch, values, .. } => batch_bytes(batch) + batch_bytes(values),
+        IngestMsg::Logs { batch, .. } | IngestMsg::Profiles { batch, .. } => batch_bytes(batch),
         IngestMsg::Metrics { batches, .. } => metric_tables(batches)
-            .map(|(_, batch)| batch_byte_size(batch))
+            .map(|(_, batch)| batch_bytes(batch))
             .sum(),
     }
 }
 
-/// Approximate in-memory byte size of an Arrow RecordBatch.
-/// Sums the buffer sizes of all arrays (data + validity + offsets).
-fn batch_byte_size(batch: &RecordBatch) -> usize {
-    batch
-        .columns()
-        .iter()
-        .map(|col| array_byte_size(col.as_ref()))
-        .sum()
-}
-
-fn array_byte_size(array: &dyn Array) -> usize {
+/// The memory a column holds: its data, validity and offsets or views.
+fn held_bytes(array: &dyn Array) -> usize {
     let data = array.to_data();
     let mut total = data
         .buffers()
@@ -1711,6 +1707,15 @@ fn array_byte_size(array: &dyn Array) -> usize {
         total += nulls.buffer().len();
     }
     total
+}
+
+/// The size of a column once DuckDB has copied it. Views of the same text hold it once, but every
+/// row is written out in full.
+fn written_bytes(array: &dyn Array) -> usize {
+    match array.as_string_view_opt() {
+        Some(views) => views.lengths().map(|length| length as usize).sum(),
+        None => held_bytes(array),
+    }
 }
 
 #[cfg(test)]

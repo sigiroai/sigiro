@@ -18,6 +18,7 @@ fn cell(column: &dyn Array, row: usize) -> String {
     }
     match column.data_type() {
         DataType::Utf8 => format!("{:?}", column.as_string::<i32>().value(row)),
+        DataType::Utf8View => format!("{:?}", column.as_string_view().value(row)),
         DataType::Int32 => column.as_primitive::<Int32Type>().value(row).to_string(),
         DataType::Int64 => column.as_primitive::<Int64Type>().value(row).to_string(),
         DataType::Float64 => column.as_primitive::<Float64Type>().value(row).to_string(),

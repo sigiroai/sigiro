@@ -2,8 +2,10 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, Float64Builder, Int32Builder, Int64Builder, StringBuilder, TimestampMicrosecondBuilder,
+    Array, ArrayBuilder, ArrayRef, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
+    StringViewBuilder, TimestampMicrosecondBuilder, UInt32Array, UInt32Builder,
 };
+use arrow::compute::take;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
@@ -129,26 +131,22 @@ fn optional_hex_id<const N: usize>(
     hex_id(name, id).map(Some)
 }
 
-/// The columns every row of one resource and scope shares, encoded once.
-struct Origin {
+/// A resource's own columns.
+struct Resource {
     service_name: String,
     service_namespace: Option<String>,
     service_instance_id: Option<String>,
-    resource_attributes: String,
-    scope_name: Option<String>,
-    scope_version: Option<String>,
-    scope_attributes: String,
+    attributes: String,
 }
 
-impl Origin {
-    /// The resource's columns, read once however many scopes it has.
+impl Resource {
     fn new(resource: Option<&ResourceLazyView<'_>>) -> Result<Self, DecodeError> {
-        let resource = match resource {
+        let attributes = match resource {
             Some(resource) => decode_attributes(&resource.attributes)?,
             None => Vec::new(),
         };
         let text = |name: &str| {
-            resource.iter().find_map(|(key, value)| match value {
+            attributes.iter().find_map(|(key, value)| match value {
                 Value::Str(text) if *key == name && !text.is_empty() => Some((*text).to_owned()),
                 _ => None,
             })
@@ -157,25 +155,74 @@ impl Origin {
             service_name: text("service.name").unwrap_or_else(|| UNKNOWN_SERVICE.to_owned()),
             service_namespace: text("service.namespace"),
             service_instance_id: text("service.instance.id"),
-            resource_attributes: Attributes::new(resource).to_json(),
-            scope_name: None,
-            scope_version: None,
-            scope_attributes: "{}".to_owned(),
+            attributes: Attributes::new(attributes).to_json(),
         })
     }
+}
 
-    /// Move on to the resource's next scope.
-    fn enter(
+/// The resource and scope columns, which every record of a scope shares. Each scope of a request is
+/// one row here and records keep its index. The finished columns are views of the text here, so a
+/// record costs 16 bytes a column however long the text is.
+#[derive(Default)]
+struct Origins {
+    service_name: StringViewBuilder,
+    service_namespace: StringViewBuilder,
+    service_instance_id: StringViewBuilder,
+    resource_attributes: StringViewBuilder,
+    scope_name: StringViewBuilder,
+    scope_version: StringViewBuilder,
+    scope_attributes: StringViewBuilder,
+}
+
+/// Which row of [`Origins`] a record came from.
+type OriginIndex = u32;
+
+struct OriginColumns {
+    service_name: ArrayRef,
+    service_namespace: ArrayRef,
+    service_instance_id: ArrayRef,
+    resource_attributes: ArrayRef,
+    scope_name: ArrayRef,
+    scope_version: ArrayRef,
+    scope_attributes: ArrayRef,
+}
+
+impl Origins {
+    fn add(
         &mut self,
+        resource: &Resource,
         scope: Option<InstrumentationScopeLazyView<'_>>,
-    ) -> Result<(), DecodeError> {
-        self.scope_name = scope.as_ref().map(|s| s.name.to_owned());
-        self.scope_version = scope.as_ref().map(|s| s.version.to_owned());
-        self.scope_attributes = match &scope {
+    ) -> Result<OriginIndex, DecodeError> {
+        let index = self.service_name.len() as OriginIndex;
+        self.service_name.append_value(&resource.service_name);
+        self.service_namespace
+            .append_option(resource.service_namespace.as_deref());
+        self.service_instance_id
+            .append_option(resource.service_instance_id.as_deref());
+        self.resource_attributes.append_value(&resource.attributes);
+        self.scope_name
+            .append_option(scope.as_ref().map(|s| s.name));
+        self.scope_version
+            .append_option(scope.as_ref().map(|s| s.version));
+        self.scope_attributes.append_value(match &scope {
             Some(scope) => Attributes::decode(&scope.attributes)?.to_json(),
             None => "{}".to_owned(),
-        };
-        Ok(())
+        });
+        Ok(index)
+    }
+
+    /// The columns of the records whose origins are `records`.
+    fn columns(&self, records: &UInt32Array) -> Result<OriginColumns, ArrowError> {
+        let column = |origins: &StringViewBuilder| take(&origins.finish_cloned(), records, None);
+        Ok(OriginColumns {
+            service_name: column(&self.service_name)?,
+            service_namespace: column(&self.service_namespace)?,
+            service_instance_id: column(&self.service_instance_id)?,
+            resource_attributes: column(&self.resource_attributes)?,
+            scope_name: column(&self.scope_name)?,
+            scope_version: column(&self.scope_version)?,
+            scope_attributes: column(&self.scope_attributes)?,
+        })
     }
 }
 
@@ -189,17 +236,11 @@ pub struct TraceBuilders {
     span_id: StringBuilder,
     parent_span_id: StringBuilder,
     trace_state: StringBuilder,
-    service_name: StringBuilder,
-    service_namespace: StringBuilder,
-    service_instance_id: StringBuilder,
+    origins: UInt32Builder,
     span_name: StringBuilder,
     span_kind: Int32Builder,
     status_code: Int32Builder,
     status_message: StringBuilder,
-    resource_attributes: StringBuilder,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
-    scope_attributes: StringBuilder,
     span_attributes: StringBuilder,
     events_json: StringBuilder,
     links_json: StringBuilder,
@@ -229,17 +270,11 @@ impl TraceBuilders {
             span_id: StringBuilder::new(),
             parent_span_id: StringBuilder::new(),
             trace_state: StringBuilder::new(),
-            service_name: StringBuilder::new(),
-            service_namespace: StringBuilder::new(),
-            service_instance_id: StringBuilder::new(),
+            origins: UInt32Builder::new(),
             span_name: StringBuilder::new(),
             span_kind: Int32Builder::new(),
             status_code: Int32Builder::new(),
             status_message: StringBuilder::new(),
-            resource_attributes: StringBuilder::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
-            scope_attributes: StringBuilder::new(),
             span_attributes: StringBuilder::new(),
             events_json: StringBuilder::new(),
             links_json: StringBuilder::new(),
@@ -250,7 +285,11 @@ impl TraceBuilders {
         }
     }
 
-    fn append_span(&mut self, span: &SpanLazyView<'_>, origin: &Origin) -> Result<(), DecodeError> {
+    fn append_span(
+        &mut self,
+        span: &SpanLazyView<'_>,
+        origin: OriginIndex,
+    ) -> Result<(), DecodeError> {
         let start = i64::try_from(span.start_time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
                 "timestamp overflow: start_time_unix_nano {} exceeds i64::MAX",
@@ -286,11 +325,7 @@ impl TraceBuilders {
             self.trace_state.append_value(span.trace_state);
         }
 
-        self.service_name.append_value(&origin.service_name);
-        self.service_namespace
-            .append_option(origin.service_namespace.as_deref());
-        self.service_instance_id
-            .append_option(origin.service_instance_id.as_deref());
+        self.origins.append_value(origin);
 
         if span.name.is_empty() {
             return Err(DecodeError::Parse(
@@ -308,12 +343,6 @@ impl TraceBuilders {
             self.status_message.append_value(status.message);
         }
 
-        self.resource_attributes
-            .append_value(&origin.resource_attributes);
-        self.scope_name.append_option(origin.scope_name.as_deref());
-        self.scope_version
-            .append_option(origin.scope_version.as_deref());
-        self.scope_attributes.append_value(&origin.scope_attributes);
         let mut attributes = decode_attributes(&span.attributes)?;
         if let Some(values) = &mut self.values {
             let refs = values
@@ -339,8 +368,12 @@ impl TraceBuilders {
         Ok(())
     }
 
-    fn finish_with_values(mut self) -> Result<(RecordBatch, Option<RecordBatch>), ArrowError> {
+    fn finish_with_values(
+        mut self,
+        origins: &Origins,
+    ) -> Result<(RecordBatch, Option<RecordBatch>), ArrowError> {
         let mut schema = traces_schema();
+        let origins = origins.columns(&self.origins.finish())?;
         let mut arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.end_timestamp.finish()),
@@ -349,17 +382,17 @@ impl TraceBuilders {
             Arc::new(self.span_id.finish()),
             Arc::new(self.parent_span_id.finish()),
             Arc::new(self.trace_state.finish()),
-            Arc::new(self.service_name.finish()),
-            Arc::new(self.service_namespace.finish()),
-            Arc::new(self.service_instance_id.finish()),
+            origins.service_name,
+            origins.service_namespace,
+            origins.service_instance_id,
             Arc::new(self.span_name.finish()),
             Arc::new(self.span_kind.finish()),
             Arc::new(self.status_code.finish()),
             Arc::new(self.status_message.finish()),
-            Arc::new(self.resource_attributes.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-            Arc::new(self.scope_attributes.finish()),
+            origins.resource_attributes,
+            origins.scope_name,
+            origins.scope_version,
+            origins.scope_attributes,
             Arc::new(self.span_attributes.finish()),
             Arc::new(self.events_json.finish()),
             Arc::new(self.links_json.finish()),
@@ -387,7 +420,8 @@ fn with_refs_column(schema: Schema) -> Schema {
 }
 
 pub fn transform_traces(bytes: &[u8], format: InputFormat) -> Result<RecordBatch, DecodeError> {
-    let (spans, _) = decode_traces(bytes, format, false)?.finish_with_values()?;
+    let (builders, origins) = decode_traces(bytes, format, false)?;
+    let (spans, _) = builders.finish_with_values(&origins)?;
     Ok(spans)
 }
 
@@ -403,16 +437,17 @@ pub fn transform_logs(
             &from_json
         }
     })?;
+    let mut origins = Origins::default();
     let mut builders = LogBuilders::new();
     let mut rejected = 0;
     for resource_logs in &request.resource_logs {
         let resource_logs = resource_logs?;
-        let mut origin = Origin::new(resource_logs.resource.get()?.as_ref())?;
+        let resource = Resource::new(resource_logs.resource.get()?.as_ref())?;
         for scope_logs in &resource_logs.scope_logs {
             let scope_logs = scope_logs?;
-            origin.enter(scope_logs.scope.get()?)?;
+            let origin = origins.add(&resource, scope_logs.scope.get()?)?;
             for log in &scope_logs.log_records {
-                match builders.append_log(&log?, &origin) {
+                match builders.append_log(&log?, origin) {
                     Ok(()) => {}
                     Err(DecodeError::Protobuf(error)) => return Err(error.into()),
                     Err(error) => {
@@ -423,7 +458,7 @@ pub fn transform_logs(
             }
         }
     }
-    Ok((builders.finish()?, rejected))
+    Ok((builders.finish(&origins)?, rejected))
 }
 
 /// Read a request without copying it. Its size was limited when it was received, and what decoding
@@ -439,7 +474,7 @@ fn decode_traces(
     bytes: &[u8],
     format: InputFormat,
     split_values: bool,
-) -> Result<TraceBuilders, DecodeError> {
+) -> Result<(TraceBuilders, Origins), DecodeError> {
     let from_json;
     let request: ExportTraceServiceRequestLazyView<'_> = decode(match format {
         InputFormat::Protobuf => bytes,
@@ -448,19 +483,20 @@ fn decode_traces(
             &from_json
         }
     })?;
+    let mut origins = Origins::default();
     let mut builders = TraceBuilders::new(split_values);
     for resource_spans in &request.resource_spans {
         let resource_spans = resource_spans?;
-        let mut origin = Origin::new(resource_spans.resource.get()?.as_ref())?;
+        let resource = Resource::new(resource_spans.resource.get()?.as_ref())?;
         for scope_spans in &resource_spans.scope_spans {
             let scope_spans = scope_spans?;
-            origin.enter(scope_spans.scope.get()?)?;
+            let origin = origins.add(&resource, scope_spans.scope.get()?)?;
             for span in &scope_spans.spans {
-                builders.append_span(&span?, &origin)?;
+                builders.append_span(&span?, origin)?;
             }
         }
     }
-    Ok(builders)
+    Ok((builders, origins))
 }
 
 /// Spans with large attribute values moved to `values`; see [`crate::span_values`].
@@ -480,9 +516,9 @@ pub fn transform_traces_split(
     bytes: &[u8],
     format: InputFormat,
 ) -> Result<SplitTraces, DecodeError> {
-    let builders = decode_traces(bytes, format, true)?;
+    let (builders, origins) = decode_traces(bytes, format, true)?;
     let clamped_spans = builders.clamped_spans;
-    let (spans, values) = builders.finish_with_values()?;
+    let (spans, values) = builders.finish_with_values(&origins)?;
     Ok(SplitTraces {
         spans,
         values: values.expect("split builders produce values"),
@@ -499,6 +535,7 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
             &from_json
         }
     })?;
+    let mut origins = Origins::default();
     let mut gauge = GaugeBuilders::new();
     let mut sum = SumBuilders::new();
     let mut histogram = HistogramBuilders::new();
@@ -507,17 +544,17 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
 
     for resource_metrics in &request.resource_metrics {
         let resource_metrics = resource_metrics?;
-        let mut origin = Origin::new(resource_metrics.resource.get()?.as_ref())?;
+        let resource = Resource::new(resource_metrics.resource.get()?.as_ref())?;
         for scope_metrics in &resource_metrics.scope_metrics {
             let scope_metrics = scope_metrics?;
-            origin.enter(scope_metrics.scope.get()?)?;
+            let origin = origins.add(&resource, scope_metrics.scope.get()?)?;
             for metric in &scope_metrics.metrics {
                 let metric = metric?;
                 let ctx = MetricContext {
                     name: metric.name,
                     description: metric.description,
                     unit: metric.unit,
-                    origin: &origin,
+                    origin,
                 };
                 match &metric.data {
                     Some(Data::Gauge(data)) => {
@@ -562,10 +599,10 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
     }
 
     Ok(MetricBatches {
-        gauge: gauge.finish()?,
-        sum: sum.finish()?,
-        histogram: histogram.finish()?,
-        exp_histogram: exp_histogram.finish()?,
+        gauge: gauge.finish(&origins)?,
+        sum: sum.finish(&origins)?,
+        histogram: histogram.finish(&origins)?,
+        exp_histogram: exp_histogram.finish(&origins)?,
         skipped,
     })
 }
@@ -590,17 +627,17 @@ fn traces_schema() -> Schema {
         Field::new("span_id", DataType::Utf8, true),
         Field::new("parent_span_id", DataType::Utf8, true),
         Field::new("trace_state", DataType::Utf8, true),
-        Field::new("service_name", DataType::Utf8, false),
-        Field::new("service_namespace", DataType::Utf8, true),
-        Field::new("service_instance_id", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8View, false),
+        Field::new("service_namespace", DataType::Utf8View, true),
+        Field::new("service_instance_id", DataType::Utf8View, true),
         Field::new("span_name", DataType::Utf8, false),
         Field::new("span_kind", DataType::Int32, false),
         Field::new("status_code", DataType::Int32, false),
         Field::new("status_message", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
-        Field::new("scope_name", DataType::Utf8, true),
-        Field::new("scope_version", DataType::Utf8, true),
-        Field::new("scope_attributes", DataType::Utf8, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
+        Field::new("scope_name", DataType::Utf8View, true),
+        Field::new("scope_version", DataType::Utf8View, true),
+        Field::new("scope_attributes", DataType::Utf8View, true),
         Field::new("span_attributes", DataType::Utf8, true),
         Field::new("events_json", DataType::Utf8, true),
         Field::new("links_json", DataType::Utf8, true),
@@ -618,16 +655,16 @@ fn logs_schema() -> Schema {
         Field::new("trace_id", DataType::Utf8, true),
         Field::new("span_id", DataType::Utf8, true),
         Field::new("event_name", DataType::Utf8, false),
-        Field::new("service_name", DataType::Utf8, false),
-        Field::new("service_namespace", DataType::Utf8, true),
-        Field::new("service_instance_id", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8View, false),
+        Field::new("service_namespace", DataType::Utf8View, true),
+        Field::new("service_instance_id", DataType::Utf8View, true),
         Field::new("severity_number", DataType::Int32, false),
         Field::new("severity_text", DataType::Utf8, false),
         Field::new("body", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
-        Field::new("scope_name", DataType::Utf8, true),
-        Field::new("scope_version", DataType::Utf8, true),
-        Field::new("scope_attributes", DataType::Utf8, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
+        Field::new("scope_name", DataType::Utf8View, true),
+        Field::new("scope_version", DataType::Utf8View, true),
+        Field::new("scope_attributes", DataType::Utf8View, true),
         Field::new("log_attributes", DataType::Utf8, true),
     ])
 }
@@ -640,13 +677,13 @@ fn gauge_schema() -> Schema {
         Field::new("metric_description", DataType::Utf8, false),
         Field::new("metric_unit", DataType::Utf8, false),
         Field::new("value", DataType::Float64, false),
-        Field::new("service_name", DataType::Utf8, false),
-        Field::new("service_namespace", DataType::Utf8, true),
-        Field::new("service_instance_id", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
-        Field::new("scope_name", DataType::Utf8, true),
-        Field::new("scope_version", DataType::Utf8, true),
-        Field::new("scope_attributes", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8View, false),
+        Field::new("service_namespace", DataType::Utf8View, true),
+        Field::new("service_instance_id", DataType::Utf8View, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
+        Field::new("scope_name", DataType::Utf8View, true),
+        Field::new("scope_version", DataType::Utf8View, true),
+        Field::new("scope_attributes", DataType::Utf8View, true),
         Field::new("metric_attributes", DataType::Utf8, true),
         Field::new("flags", DataType::Int32, true),
         Field::new("exemplars_json", DataType::Utf8, true),
@@ -661,13 +698,13 @@ fn sum_schema() -> Schema {
         Field::new("metric_description", DataType::Utf8, false),
         Field::new("metric_unit", DataType::Utf8, false),
         Field::new("value", DataType::Float64, false),
-        Field::new("service_name", DataType::Utf8, false),
-        Field::new("service_namespace", DataType::Utf8, true),
-        Field::new("service_instance_id", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
-        Field::new("scope_name", DataType::Utf8, true),
-        Field::new("scope_version", DataType::Utf8, true),
-        Field::new("scope_attributes", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8View, false),
+        Field::new("service_namespace", DataType::Utf8View, true),
+        Field::new("service_instance_id", DataType::Utf8View, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
+        Field::new("scope_name", DataType::Utf8View, true),
+        Field::new("scope_version", DataType::Utf8View, true),
+        Field::new("scope_attributes", DataType::Utf8View, true),
         Field::new("metric_attributes", DataType::Utf8, true),
         Field::new("flags", DataType::Int32, true),
         Field::new("exemplars_json", DataType::Utf8, true),
@@ -689,13 +726,13 @@ fn histogram_schema() -> Schema {
         Field::new("max", DataType::Float64, true),
         Field::new("bucket_counts", DataType::Utf8, false),
         Field::new("explicit_bounds", DataType::Utf8, false),
-        Field::new("service_name", DataType::Utf8, false),
-        Field::new("service_namespace", DataType::Utf8, true),
-        Field::new("service_instance_id", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
-        Field::new("scope_name", DataType::Utf8, true),
-        Field::new("scope_version", DataType::Utf8, true),
-        Field::new("scope_attributes", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8View, false),
+        Field::new("service_namespace", DataType::Utf8View, true),
+        Field::new("service_instance_id", DataType::Utf8View, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
+        Field::new("scope_name", DataType::Utf8View, true),
+        Field::new("scope_version", DataType::Utf8View, true),
+        Field::new("scope_attributes", DataType::Utf8View, true),
         Field::new("metric_attributes", DataType::Utf8, true),
         Field::new("flags", DataType::Int32, true),
         Field::new("exemplars_json", DataType::Utf8, true),
@@ -721,13 +758,13 @@ fn exp_histogram_schema() -> Schema {
         Field::new("positive_bucket_counts", DataType::Utf8, false),
         Field::new("negative_offset", DataType::Int32, true),
         Field::new("negative_bucket_counts", DataType::Utf8, false),
-        Field::new("service_name", DataType::Utf8, false),
-        Field::new("service_namespace", DataType::Utf8, true),
-        Field::new("service_instance_id", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
-        Field::new("scope_name", DataType::Utf8, true),
-        Field::new("scope_version", DataType::Utf8, true),
-        Field::new("scope_attributes", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8View, false),
+        Field::new("service_namespace", DataType::Utf8View, true),
+        Field::new("service_instance_id", DataType::Utf8View, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
+        Field::new("scope_name", DataType::Utf8View, true),
+        Field::new("scope_version", DataType::Utf8View, true),
+        Field::new("scope_attributes", DataType::Utf8View, true),
         Field::new("metric_attributes", DataType::Utf8, true),
         Field::new("flags", DataType::Int32, true),
         Field::new("exemplars_json", DataType::Utf8, true),
@@ -822,16 +859,10 @@ pub struct LogBuilders {
     trace_id: StringBuilder,
     span_id: StringBuilder,
     event_name: StringBuilder,
-    service_name: StringBuilder,
-    service_namespace: StringBuilder,
-    service_instance_id: StringBuilder,
+    origins: UInt32Builder,
     severity_number: Int32Builder,
     severity_text: StringBuilder,
     body: StringBuilder,
-    resource_attributes: StringBuilder,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
-    scope_attributes: StringBuilder,
     log_attributes: StringBuilder,
 }
 
@@ -844,16 +875,10 @@ impl LogBuilders {
             trace_id: StringBuilder::new(),
             span_id: StringBuilder::new(),
             event_name: StringBuilder::new(),
-            service_name: StringBuilder::new(),
-            service_namespace: StringBuilder::new(),
-            service_instance_id: StringBuilder::new(),
+            origins: UInt32Builder::new(),
             severity_number: Int32Builder::new(),
             severity_text: StringBuilder::new(),
             body: StringBuilder::new(),
-            resource_attributes: StringBuilder::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
-            scope_attributes: StringBuilder::new(),
             log_attributes: StringBuilder::new(),
         }
     }
@@ -862,7 +887,7 @@ impl LogBuilders {
     fn append_log(
         &mut self,
         log: &LogRecordLazyView<'_>,
-        origin: &Origin,
+        origin: OriginIndex,
     ) -> Result<(), DecodeError> {
         let time = i64::try_from(log.time_unix_nano).map_err(|_| {
             DecodeError::Unsupported(format!(
@@ -912,23 +937,13 @@ impl LogBuilders {
             .append_option(span_id.as_ref().map(|id| id.as_str()));
 
         self.event_name.append_value(log.event_name);
-        self.service_name.append_value(&origin.service_name);
-        self.service_namespace
-            .append_option(origin.service_namespace.as_deref());
-        self.service_instance_id
-            .append_option(origin.service_instance_id.as_deref());
+        self.origins.append_value(origin);
 
         self.severity_number
             .append_value(log.severity_number.to_i32());
         self.severity_text.append_value(log.severity_text);
         self.body.append_value(body);
 
-        self.resource_attributes
-            .append_value(&origin.resource_attributes);
-        self.scope_name.append_option(origin.scope_name.as_deref());
-        self.scope_version
-            .append_option(origin.scope_version.as_deref());
-        self.scope_attributes.append_value(&origin.scope_attributes);
         self.json.clear();
         attributes.write_json(&mut self.json);
         self.log_attributes.append_value(&self.json);
@@ -936,24 +951,25 @@ impl LogBuilders {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<RecordBatch, ArrowError> {
+    fn finish(mut self, origins: &Origins) -> Result<RecordBatch, ArrowError> {
         let schema = logs_schema();
+        let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.observed_timestamp.finish()),
             Arc::new(self.trace_id.finish()),
             Arc::new(self.span_id.finish()),
             Arc::new(self.event_name.finish()),
-            Arc::new(self.service_name.finish()),
-            Arc::new(self.service_namespace.finish()),
-            Arc::new(self.service_instance_id.finish()),
+            origins.service_name,
+            origins.service_namespace,
+            origins.service_instance_id,
             Arc::new(self.severity_number.finish()),
             Arc::new(self.severity_text.finish()),
             Arc::new(self.body.finish()),
-            Arc::new(self.resource_attributes.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-            Arc::new(self.scope_attributes.finish()),
+            origins.resource_attributes,
+            origins.scope_name,
+            origins.scope_version,
+            origins.scope_attributes,
             Arc::new(self.log_attributes.finish()),
         ];
         RecordBatch::try_new(Arc::new(schema), arrays)
@@ -970,7 +986,7 @@ struct MetricContext<'a> {
     name: &'a str,
     description: &'a str,
     unit: &'a str,
-    origin: &'a Origin,
+    origin: OriginIndex,
 }
 
 struct GaugeBuilders {
@@ -980,13 +996,7 @@ struct GaugeBuilders {
     metric_description: StringBuilder,
     metric_unit: StringBuilder,
     value: Float64Builder,
-    service_name: StringBuilder,
-    service_namespace: StringBuilder,
-    service_instance_id: StringBuilder,
-    resource_attributes: StringBuilder,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
-    scope_attributes: StringBuilder,
+    origins: UInt32Builder,
     metric_attributes: StringBuilder,
     flags: Int32Builder,
     exemplars_json: StringBuilder,
@@ -1001,13 +1011,7 @@ impl GaugeBuilders {
             metric_description: StringBuilder::new(),
             metric_unit: StringBuilder::new(),
             value: Float64Builder::new(),
-            service_name: StringBuilder::new(),
-            service_namespace: StringBuilder::new(),
-            service_instance_id: StringBuilder::new(),
-            resource_attributes: StringBuilder::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
-            scope_attributes: StringBuilder::new(),
+            origins: UInt32Builder::new(),
             metric_attributes: StringBuilder::new(),
             flags: Int32Builder::new(),
             exemplars_json: StringBuilder::new(),
@@ -1050,18 +1054,7 @@ impl GaugeBuilders {
         self.metric_unit.append_value(ctx.unit);
         self.value.append_value(val);
 
-        let origin = ctx.origin;
-        self.service_name.append_value(&origin.service_name);
-        self.service_namespace
-            .append_option(origin.service_namespace.as_deref());
-        self.service_instance_id
-            .append_option(origin.service_instance_id.as_deref());
-        self.resource_attributes
-            .append_value(&origin.resource_attributes);
-        self.scope_name.append_option(origin.scope_name.as_deref());
-        self.scope_version
-            .append_option(origin.scope_version.as_deref());
-        self.scope_attributes.append_value(&origin.scope_attributes);
+        self.origins.append_value(ctx.origin);
         self.metric_attributes
             .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
@@ -1071,12 +1064,13 @@ impl GaugeBuilders {
         Ok(true)
     }
 
-    fn finish(mut self) -> Result<Option<RecordBatch>, ArrowError> {
+    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
         let metric_name = self.metric_name.finish();
         if metric_name.len() == 0 {
             return Ok(None);
         }
         let schema = gauge_schema();
+        let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
@@ -1084,13 +1078,13 @@ impl GaugeBuilders {
             Arc::new(self.metric_description.finish()),
             Arc::new(self.metric_unit.finish()),
             Arc::new(self.value.finish()),
-            Arc::new(self.service_name.finish()),
-            Arc::new(self.service_namespace.finish()),
-            Arc::new(self.service_instance_id.finish()),
-            Arc::new(self.resource_attributes.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-            Arc::new(self.scope_attributes.finish()),
+            origins.service_name,
+            origins.service_namespace,
+            origins.service_instance_id,
+            origins.resource_attributes,
+            origins.scope_name,
+            origins.scope_version,
+            origins.scope_attributes,
             Arc::new(self.metric_attributes.finish()),
             Arc::new(self.flags.finish()),
             Arc::new(self.exemplars_json.finish()),
@@ -1106,13 +1100,7 @@ struct SumBuilders {
     metric_description: StringBuilder,
     metric_unit: StringBuilder,
     value: Float64Builder,
-    service_name: StringBuilder,
-    service_namespace: StringBuilder,
-    service_instance_id: StringBuilder,
-    resource_attributes: StringBuilder,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
-    scope_attributes: StringBuilder,
+    origins: UInt32Builder,
     metric_attributes: StringBuilder,
     flags: Int32Builder,
     exemplars_json: StringBuilder,
@@ -1129,13 +1117,7 @@ impl SumBuilders {
             metric_description: StringBuilder::new(),
             metric_unit: StringBuilder::new(),
             value: Float64Builder::new(),
-            service_name: StringBuilder::new(),
-            service_namespace: StringBuilder::new(),
-            service_instance_id: StringBuilder::new(),
-            resource_attributes: StringBuilder::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
-            scope_attributes: StringBuilder::new(),
+            origins: UInt32Builder::new(),
             metric_attributes: StringBuilder::new(),
             flags: Int32Builder::new(),
             exemplars_json: StringBuilder::new(),
@@ -1182,18 +1164,7 @@ impl SumBuilders {
         self.metric_unit.append_value(ctx.unit);
         self.value.append_value(val);
 
-        let origin = ctx.origin;
-        self.service_name.append_value(&origin.service_name);
-        self.service_namespace
-            .append_option(origin.service_namespace.as_deref());
-        self.service_instance_id
-            .append_option(origin.service_instance_id.as_deref());
-        self.resource_attributes
-            .append_value(&origin.resource_attributes);
-        self.scope_name.append_option(origin.scope_name.as_deref());
-        self.scope_version
-            .append_option(origin.scope_version.as_deref());
-        self.scope_attributes.append_value(&origin.scope_attributes);
+        self.origins.append_value(ctx.origin);
         self.metric_attributes
             .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
@@ -1205,12 +1176,13 @@ impl SumBuilders {
         Ok(true)
     }
 
-    fn finish(mut self) -> Result<Option<RecordBatch>, ArrowError> {
+    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
         let metric_name = self.metric_name.finish();
         if metric_name.len() == 0 {
             return Ok(None);
         }
         let schema = sum_schema();
+        let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
@@ -1218,13 +1190,13 @@ impl SumBuilders {
             Arc::new(self.metric_description.finish()),
             Arc::new(self.metric_unit.finish()),
             Arc::new(self.value.finish()),
-            Arc::new(self.service_name.finish()),
-            Arc::new(self.service_namespace.finish()),
-            Arc::new(self.service_instance_id.finish()),
-            Arc::new(self.resource_attributes.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-            Arc::new(self.scope_attributes.finish()),
+            origins.service_name,
+            origins.service_namespace,
+            origins.service_instance_id,
+            origins.resource_attributes,
+            origins.scope_name,
+            origins.scope_version,
+            origins.scope_attributes,
             Arc::new(self.metric_attributes.finish()),
             Arc::new(self.flags.finish()),
             Arc::new(self.exemplars_json.finish()),
@@ -1247,13 +1219,7 @@ struct HistogramBuilders {
     max: Float64Builder,
     bucket_counts: StringBuilder,
     explicit_bounds: StringBuilder,
-    service_name: StringBuilder,
-    service_namespace: StringBuilder,
-    service_instance_id: StringBuilder,
-    resource_attributes: StringBuilder,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
-    scope_attributes: StringBuilder,
+    origins: UInt32Builder,
     metric_attributes: StringBuilder,
     flags: Int32Builder,
     exemplars_json: StringBuilder,
@@ -1274,13 +1240,7 @@ impl HistogramBuilders {
             max: Float64Builder::new(),
             bucket_counts: StringBuilder::new(),
             explicit_bounds: StringBuilder::new(),
-            service_name: StringBuilder::new(),
-            service_namespace: StringBuilder::new(),
-            service_instance_id: StringBuilder::new(),
-            resource_attributes: StringBuilder::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
-            scope_attributes: StringBuilder::new(),
+            origins: UInt32Builder::new(),
             metric_attributes: StringBuilder::new(),
             flags: Int32Builder::new(),
             exemplars_json: StringBuilder::new(),
@@ -1337,18 +1297,7 @@ impl HistogramBuilders {
             serde_json::to_string(&point.explicit_bounds[..]).unwrap_or_else(|_| "[]".into()),
         );
 
-        let origin = ctx.origin;
-        self.service_name.append_value(&origin.service_name);
-        self.service_namespace
-            .append_option(origin.service_namespace.as_deref());
-        self.service_instance_id
-            .append_option(origin.service_instance_id.as_deref());
-        self.resource_attributes
-            .append_value(&origin.resource_attributes);
-        self.scope_name.append_option(origin.scope_name.as_deref());
-        self.scope_version
-            .append_option(origin.scope_version.as_deref());
-        self.scope_attributes.append_value(&origin.scope_attributes);
+        self.origins.append_value(ctx.origin);
         self.metric_attributes
             .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
@@ -1359,12 +1308,13 @@ impl HistogramBuilders {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Option<RecordBatch>, ArrowError> {
+    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
         let metric_name = self.metric_name.finish();
         if metric_name.len() == 0 {
             return Ok(None);
         }
         let schema = histogram_schema();
+        let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
@@ -1377,13 +1327,13 @@ impl HistogramBuilders {
             Arc::new(self.max.finish()),
             Arc::new(self.bucket_counts.finish()),
             Arc::new(self.explicit_bounds.finish()),
-            Arc::new(self.service_name.finish()),
-            Arc::new(self.service_namespace.finish()),
-            Arc::new(self.service_instance_id.finish()),
-            Arc::new(self.resource_attributes.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-            Arc::new(self.scope_attributes.finish()),
+            origins.service_name,
+            origins.service_namespace,
+            origins.service_instance_id,
+            origins.resource_attributes,
+            origins.scope_name,
+            origins.scope_version,
+            origins.scope_attributes,
             Arc::new(self.metric_attributes.finish()),
             Arc::new(self.flags.finish()),
             Arc::new(self.exemplars_json.finish()),
@@ -1410,13 +1360,7 @@ struct ExpHistogramBuilders {
     positive_bucket_counts: StringBuilder,
     negative_offset: Int32Builder,
     negative_bucket_counts: StringBuilder,
-    service_name: StringBuilder,
-    service_namespace: StringBuilder,
-    service_instance_id: StringBuilder,
-    resource_attributes: StringBuilder,
-    scope_name: StringBuilder,
-    scope_version: StringBuilder,
-    scope_attributes: StringBuilder,
+    origins: UInt32Builder,
     metric_attributes: StringBuilder,
     flags: Int32Builder,
     exemplars_json: StringBuilder,
@@ -1442,13 +1386,7 @@ impl ExpHistogramBuilders {
             positive_bucket_counts: StringBuilder::new(),
             negative_offset: Int32Builder::new(),
             negative_bucket_counts: StringBuilder::new(),
-            service_name: StringBuilder::new(),
-            service_namespace: StringBuilder::new(),
-            service_instance_id: StringBuilder::new(),
-            resource_attributes: StringBuilder::new(),
-            scope_name: StringBuilder::new(),
-            scope_version: StringBuilder::new(),
-            scope_attributes: StringBuilder::new(),
+            origins: UInt32Builder::new(),
             metric_attributes: StringBuilder::new(),
             flags: Int32Builder::new(),
             exemplars_json: StringBuilder::new(),
@@ -1522,18 +1460,7 @@ impl ExpHistogramBuilders {
             self.negative_bucket_counts.append_value("[]");
         }
 
-        let origin = ctx.origin;
-        self.service_name.append_value(&origin.service_name);
-        self.service_namespace
-            .append_option(origin.service_namespace.as_deref());
-        self.service_instance_id
-            .append_option(origin.service_instance_id.as_deref());
-        self.resource_attributes
-            .append_value(&origin.resource_attributes);
-        self.scope_name.append_option(origin.scope_name.as_deref());
-        self.scope_version
-            .append_option(origin.scope_version.as_deref());
-        self.scope_attributes.append_value(&origin.scope_attributes);
+        self.origins.append_value(ctx.origin);
         self.metric_attributes
             .append_value(Attributes::decode(&point.attributes)?.to_json());
         self.flags.append_value(point.flags as i32);
@@ -1544,12 +1471,13 @@ impl ExpHistogramBuilders {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Option<RecordBatch>, ArrowError> {
+    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
         let metric_name = self.metric_name.finish();
         if metric_name.len() == 0 {
             return Ok(None);
         }
         let schema = exp_histogram_schema();
+        let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
@@ -1567,13 +1495,13 @@ impl ExpHistogramBuilders {
             Arc::new(self.positive_bucket_counts.finish()),
             Arc::new(self.negative_offset.finish()),
             Arc::new(self.negative_bucket_counts.finish()),
-            Arc::new(self.service_name.finish()),
-            Arc::new(self.service_namespace.finish()),
-            Arc::new(self.service_instance_id.finish()),
-            Arc::new(self.resource_attributes.finish()),
-            Arc::new(self.scope_name.finish()),
-            Arc::new(self.scope_version.finish()),
-            Arc::new(self.scope_attributes.finish()),
+            origins.service_name,
+            origins.service_namespace,
+            origins.service_instance_id,
+            origins.resource_attributes,
+            origins.scope_name,
+            origins.scope_version,
+            origins.scope_attributes,
             Arc::new(self.metric_attributes.finish()),
             Arc::new(self.flags.finish()),
             Arc::new(self.exemplars_json.finish()),

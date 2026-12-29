@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use arrow::array::{StringArray, TimestampMicrosecondArray};
+use arrow::array::{AsArray, TimestampMicrosecondArray};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sigiro_otlp::buffa::Message;
@@ -360,13 +360,12 @@ fn assert_string(
     row: usize,
     expected: &str,
 ) {
-    let idx = batch.schema().index_of(column).unwrap();
-    let array = batch
-        .column(idx)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    assert_eq!(array.value(row), expected);
+    let array = batch.column_by_name(column).unwrap();
+    let value = match array.as_string_view_opt() {
+        Some(views) => views.value(row),
+        None => array.as_string::<i32>().value(row),
+    };
+    assert_eq!(value, expected);
 }
 
 fn assert_timestamp(
