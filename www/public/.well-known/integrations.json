@@ -76,7 +76,7 @@
         },
         {
           "registryType": "oci",
-          "identifier": "ghcr.io/akshatagarwl/sigiro"
+          "identifier": "ghcr.io/sigiroai/sigiro"
         }
       ],
       "basis": {
