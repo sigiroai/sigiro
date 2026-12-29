@@ -1706,15 +1706,21 @@ fn held_bytes(array: &dyn Array) -> usize {
     if let Some(nulls) = data.nulls() {
         total += nulls.buffer().len();
     }
-    total
+    match array.as_list_opt::<i32>() {
+        Some(lists) => total + held_bytes(lists.values()),
+        None => total,
+    }
 }
 
 /// The size of a column once DuckDB has copied it. Views of the same text hold it once, but every
 /// row is written out in full.
 fn written_bytes(array: &dyn Array) -> usize {
-    match array.as_string_view_opt() {
-        Some(views) => views.lengths().map(|length| length as usize).sum(),
-        None => held_bytes(array),
+    if let Some(views) = array.as_string_view_opt() {
+        views.lengths().map(|length| length as usize).sum()
+    } else if let Some(lists) = array.as_list_opt::<i32>() {
+        size_of_val(lists.value_offsets()) + written_bytes(lists.values())
+    } else {
+        held_bytes(array)
     }
 }
 

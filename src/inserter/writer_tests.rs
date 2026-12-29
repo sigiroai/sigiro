@@ -68,6 +68,22 @@ fn shared_text_is_held_once_and_written_for_every_row() {
     assert_eq!(written_bytes(&column), bodies.len() * service.len());
 }
 
+/// A profile's stack traces are lists, and most of its size.
+#[test]
+fn text_inside_lists_counts_toward_the_size_of_a_request() {
+    use arrow::array::{ListBuilder, StringViewBuilder};
+    let frame = "a::function::name::too::long::for::a::view";
+    let mut stacks = ListBuilder::new(StringViewBuilder::new().with_deduplicate_strings());
+    for _ in 0..100 {
+        stacks.append_value([Some(frame); 10]);
+    }
+    let stacks = stacks.finish();
+    let offsets = 101 * 4;
+
+    assert_eq!(held_bytes(&stacks), offsets + 1000 * 16 + frame.len());
+    assert_eq!(written_bytes(&stacks), offsets + 1000 * frame.len());
+}
+
 fn stored_logs(pool: &ProjectPool, project: &str) -> i64 {
     let readers = pool.create_project(project).unwrap();
     let reader = readers.get().unwrap();
