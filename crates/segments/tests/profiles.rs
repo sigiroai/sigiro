@@ -1,4 +1,4 @@
-use arrow::array::{Array, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
+use arrow::array::{Array, AsArray, Int64Array, ListArray, TimestampMicrosecondArray};
 use arrow::record_batch::RecordBatch;
 use sigiro_otlp::buffa::Message;
 use sigiro_otlp::collector::profiles::v1development::ExportProfilesServiceRequest;
@@ -15,15 +15,12 @@ use sigiro_segments::profile_export::{
 use sigiro_segments::{Table, transform_otlp_profiles, write_segment};
 
 fn strings(batch: &RecordBatch, column: &str) -> Vec<String> {
-    let array = batch
-        .column_by_name(column)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    (0..array.len())
-        .map(|row| array.value(row).to_string())
-        .collect()
+    let array = batch.column_by_name(column).unwrap();
+    let text = |row| match array.as_string_view_opt() {
+        Some(views) => views.value(row),
+        None => array.as_string::<i32>().value(row),
+    };
+    (0..array.len()).map(|row| text(row).to_string()).collect()
 }
 
 fn stacks(batch: &RecordBatch) -> Vec<Vec<String>> {
@@ -36,7 +33,7 @@ fn stacks(batch: &RecordBatch) -> Vec<Vec<String>> {
     (0..array.len())
         .map(|row| {
             let frames = array.value(row);
-            let frames = frames.as_any().downcast_ref::<StringArray>().unwrap();
+            let frames = frames.as_string_view();
             (0..frames.len())
                 .map(|i| frames.value(i).to_string())
                 .collect()

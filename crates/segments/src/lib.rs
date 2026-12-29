@@ -2,8 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{Array, TimestampMicrosecondArray, TimestampMicrosecondBuilder};
+use arrow::array::{
+    Array, ArrayRef, StringViewBuilder, TimestampMicrosecondArray, TimestampMicrosecondBuilder,
+    UInt32Array,
+};
 use arrow::datatypes::{DataType, Field, TimeUnit};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -106,6 +110,12 @@ pub fn timestamp_type() -> DataType {
 /// A non-null point-in-time column named `name`.
 pub(crate) fn timestamp_field(name: &str) -> Field {
     Field::new(name, timestamp_type(), false)
+}
+
+/// A column of views: for each of `rows`, the text `distinct` has at that index. Text that many
+/// rows share is stored once this way, and each row costs 16 bytes.
+fn repeat(distinct: &StringViewBuilder, rows: &UInt32Array) -> Result<ArrayRef, ArrowError> {
+    arrow::compute::take(&distinct.finish_cloned(), rows, None)
 }
 
 /// A builder for a point-in-time column.

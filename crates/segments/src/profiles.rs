@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use arrow::array::{Int64Array, ListBuilder, StringBuilder, TimestampMicrosecondArray};
+use arrow::array::{
+    ArrayBuilder, ArrayRef, Int64Array, ListArray, StringBuilder, StringViewBuilder,
+    TimestampMicrosecondArray, UInt32Builder,
+};
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use sigiro_otlp::buffa::{LazyMessageView, LazyRepeatedView, RepeatedView};
@@ -11,7 +15,7 @@ use sigiro_otlp::profiles::v1development::{
 };
 
 use crate::attributes::{Attributes, Value, decode_attributes};
-use crate::{DecodeError, SpanId, TraceId};
+use crate::{DecodeError, SpanId, TraceId, repeat};
 
 /// Frames kept per stack (leaf side). Deeper stacks lose their outermost
 /// callers.
@@ -76,22 +80,22 @@ impl<'a> Dictionary<'a> {
 ///   → Dictionary.string_table[]
 pub(crate) fn profile_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
-        Field::new("profile_id", DataType::Utf8, true),
+        Field::new("profile_id", DataType::Utf8View, true),
         Field::new("trace_id", DataType::Utf8, true),
         Field::new("span_id", DataType::Utf8, true),
-        Field::new("service_name", DataType::Utf8, false),
+        Field::new("service_name", DataType::Utf8View, false),
         crate::timestamp_field("timestamp"),
-        Field::new("profile_type", DataType::Utf8, true),
-        Field::new(
-            "stack_trace",
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-            true,
-        ),
+        Field::new("profile_type", DataType::Utf8View, true),
+        Field::new("stack_trace", DataType::List(Arc::new(frame_field())), true),
         Field::new("value", DataType::Int64, true),
-        Field::new("unit", DataType::Utf8, true),
-        Field::new("resource_attributes", DataType::Utf8, true),
+        Field::new("unit", DataType::Utf8View, true),
+        Field::new("resource_attributes", DataType::Utf8View, true),
         Field::new("labels", DataType::Utf8, true),
     ]))
+}
+
+fn frame_field() -> Field {
+    Field::new("item", DataType::Utf8View, true)
 }
 
 /// The display name of a sample type. Mutex and block profiles share the
@@ -108,114 +112,150 @@ pub(crate) fn display_profile_type(kind: Option<&str>, sample_type: &str) -> Str
     }
 }
 
+/// The columns every sample of a profile shares, stored once per profile.
+#[derive(Default)]
+struct Profiles {
+    id: StringViewBuilder,
+    service_name: StringViewBuilder,
+    profile_type: StringViewBuilder,
+    unit: StringViewBuilder,
+    resource_attributes: StringViewBuilder,
+}
+
+struct Profile<'a> {
+    id: &'a str,
+    service_name: &'a str,
+    profile_type: &'a str,
+    unit: &'a str,
+    resource_attributes: Option<&'a str>,
+}
+
+/// Which row of [`Profiles`] a sample came from.
+type ProfileIndex = u32;
+
+/// The names of stack frames, each stored once however many stacks it is in.
+struct Frames {
+    text: StringViewBuilder,
+    /// Where the name at each index of the string table is in `text`, once a stack has used it.
+    named: Vec<Option<FrameIndex>>,
+    /// The same for locations known only by address.
+    unnamed: Vec<Option<FrameIndex>>,
+}
+
+/// Which row of [`Frames::text`] a frame is.
+type FrameIndex = u32;
+
+impl Frames {
+    fn new(dict: &Dictionary<'_>) -> Self {
+        Self {
+            text: StringViewBuilder::new(),
+            named: vec![None; dict.string_table.len()],
+            unnamed: vec![None; dict.location_table.len()],
+        }
+    }
+
+    fn named(&mut self, string: usize, name: &str) -> FrameIndex {
+        *self.named[string].get_or_insert_with(|| push_text(&mut self.text, name))
+    }
+
+    fn unnamed(&mut self, location: usize, address: u64) -> FrameIndex {
+        *self.unnamed[location]
+            .get_or_insert_with(|| push_text(&mut self.text, &format!("0x{address:x}")))
+    }
+}
+
+fn push_text(text: &mut StringViewBuilder, value: &str) -> FrameIndex {
+    text.append_value(value);
+    text.len() as FrameIndex - 1
+}
+
 /// Column builders for profile rows.
+#[derive(Default)]
 struct Rows {
-    profile_ids: StringBuilder,
+    profiles: Profiles,
+    profile: UInt32Builder,
     trace_ids: StringBuilder,
     span_ids: StringBuilder,
-    service_names: StringBuilder,
     timestamps: Vec<i64>,
-    profile_types: StringBuilder,
-    stack_traces: ListBuilder<StringBuilder>,
+    stack_lengths: Vec<usize>,
+    frames: UInt32Builder,
     values: Vec<i64>,
-    units: StringBuilder,
-    resource_attrs: StringBuilder,
     labels: StringBuilder,
 }
 
-struct Row<'a, S: AsRef<str>> {
-    profile_id: &'a str,
-    link: Option<&'a (TraceId, SpanId)>,
-    service_name: &'a str,
+struct Row<'a> {
+    profile: ProfileIndex,
     timestamp_us: i64,
-    profile_type: &'a str,
-    stack: &'a [S],
+    link: Option<&'a (TraceId, SpanId)>,
+    stack: &'a [FrameIndex],
     value: i64,
-    unit: &'a str,
-    resource_attributes: Option<&'a str>,
     labels: Option<&'a str>,
 }
 
 impl Rows {
-    fn new() -> Self {
-        Self {
-            profile_ids: StringBuilder::new(),
-            trace_ids: StringBuilder::new(),
-            span_ids: StringBuilder::new(),
-            service_names: StringBuilder::new(),
-            timestamps: Vec::new(),
-            profile_types: StringBuilder::new(),
-            stack_traces: ListBuilder::new(StringBuilder::new()).with_field(Arc::new(Field::new(
-                "item",
-                DataType::Utf8,
-                true,
-            ))),
-            values: Vec::new(),
-            units: StringBuilder::new(),
-            resource_attrs: StringBuilder::new(),
-            labels: StringBuilder::new(),
-        }
+    fn add_profile(&mut self, profile: &Profile<'_>) -> ProfileIndex {
+        let profiles = &mut self.profiles;
+        profiles.id.append_value(profile.id);
+        profiles.service_name.append_value(profile.service_name);
+        profiles.profile_type.append_value(profile.profile_type);
+        profiles.unit.append_value(profile.unit);
+        profiles
+            .resource_attributes
+            .append_option(profile.resource_attributes);
+        profiles.id.len() as ProfileIndex - 1
     }
 
-    fn push<S: AsRef<str>>(&mut self, row: Row<'_, S>) {
-        self.profile_ids.append_value(row.profile_id);
-        match row.link {
-            Some((trace_id, span_id)) => {
-                self.trace_ids.append_value(trace_id.as_ref());
-                self.span_ids.append_value(span_id.as_ref());
-            }
-            None => {
-                self.trace_ids.append_null();
-                self.span_ids.append_null();
-            }
-        }
-        self.service_names.append_value(row.service_name);
+    fn push(&mut self, row: &Row<'_>) {
+        self.profile.append_value(row.profile);
+        self.trace_ids
+            .append_option(row.link.map(|(trace_id, _)| trace_id.as_ref()));
+        self.span_ids
+            .append_option(row.link.map(|(_, span_id)| span_id.as_ref()));
         self.timestamps.push(row.timestamp_us);
-        self.profile_types.append_value(row.profile_type);
-        for frame in row.stack {
-            self.stack_traces.values().append_value(frame.as_ref());
-        }
-        self.stack_traces.append(true);
+        self.stack_lengths.push(row.stack.len());
+        self.frames.append_slice(row.stack);
         self.values.push(row.value);
-        self.units.append_value(row.unit);
-        self.resource_attrs.append_option(row.resource_attributes);
         self.labels.append_option(row.labels);
     }
 
-    fn finish(mut self) -> Result<RecordBatch, DecodeError> {
-        RecordBatch::try_new(
-            profile_schema(),
-            vec![
-                Arc::new(self.profile_ids.finish()),
-                Arc::new(self.trace_ids.finish()),
-                Arc::new(self.span_ids.finish()),
-                Arc::new(self.service_names.finish()),
-                Arc::new(
-                    TimestampMicrosecondArray::from(self.timestamps)
-                        .with_timezone(crate::TIME_ZONE),
-                ),
-                Arc::new(self.profile_types.finish()),
-                Arc::new(self.stack_traces.finish()),
-                Arc::new(Int64Array::from(self.values)),
-                Arc::new(self.units.finish()),
-                Arc::new(self.resource_attrs.finish()),
-                Arc::new(self.labels.finish()),
-            ],
-        )
-        .map_err(DecodeError::from)
+    fn finish(mut self, frames: &StringViewBuilder) -> Result<RecordBatch, DecodeError> {
+        let profile = self.profile.finish();
+        let stacks = ListArray::try_new(
+            Arc::new(frame_field()),
+            OffsetBuffer::from_lengths(self.stack_lengths),
+            repeat(frames, &self.frames.finish())?,
+            None,
+        )?;
+        let columns: Vec<ArrayRef> = vec![
+            repeat(&self.profiles.id, &profile)?,
+            Arc::new(self.trace_ids.finish()),
+            Arc::new(self.span_ids.finish()),
+            repeat(&self.profiles.service_name, &profile)?,
+            Arc::new(
+                TimestampMicrosecondArray::from(self.timestamps).with_timezone(crate::TIME_ZONE),
+            ),
+            repeat(&self.profiles.profile_type, &profile)?,
+            Arc::new(stacks),
+            Arc::new(Int64Array::from(self.values)),
+            repeat(&self.profiles.unit, &profile)?,
+            repeat(&self.profiles.resource_attributes, &profile)?,
+            Arc::new(self.labels.finish()),
+        ];
+        Ok(RecordBatch::try_new(profile_schema(), columns)?)
     }
 }
 
 fn transform_profiles_request(
     request: ExportProfilesServiceRequestLazyView<'_>,
 ) -> Result<RecordBatch, DecodeError> {
-    let mut rows = Rows::new();
+    let mut rows = Rows::default();
     let Some(dict) = request.dictionary.get()? else {
         tracing::debug!("profiles request has no dictionary, returning empty batch");
-        return rows.finish();
+        return rows.finish(&StringViewBuilder::new());
     };
     let dict = Dictionary::decode(dict)?;
     let string_table = &dict.string_table[..];
+    let mut frames = Frames::new(&dict);
 
     let resolve_str = |idx: i32| -> Result<&str, DecodeError> {
         usize::try_from(idx)
@@ -230,14 +270,14 @@ fn transform_profiles_request(
     };
 
     /// Resolve a stack from sample.stack_index through the dictionary tables.
-    /// Returns function names from root to leaf, expanding inlined frames,
+    /// Returns its frames from root to leaf, expanding inlined frames,
     /// capped at MAX_FRAMES frames. Returns Err on any index out of bounds —
     /// malformed profiles are rejected entirely.
-    fn resolve_stack<'a>(
+    fn resolve_stack(
         stack_index: i32,
         dict: &Dictionary<'_>,
-        string_table: &[&'a str],
-    ) -> Result<Vec<std::borrow::Cow<'a, str>>, DecodeError> {
+        frames: &mut Frames,
+    ) -> Result<Vec<FrameIndex>, DecodeError> {
         let stack = usize::try_from(stack_index)
             .ok()
             .and_then(|i| dict.stack_table.get(i))
@@ -247,11 +287,11 @@ fn transform_profiles_request(
                     dict.stack_table.len()
                 ))
             })?;
-        let mut frames = Vec::with_capacity(stack.location_indices.len().min(MAX_FRAMES));
+        let mut resolved = Vec::with_capacity(stack.location_indices.len().min(MAX_FRAMES));
         'locations: for (frame_pos, &loc_idx) in stack.location_indices.iter().enumerate() {
-            let loc = usize::try_from(loc_idx)
+            let (location, loc) = usize::try_from(loc_idx)
                 .ok()
-                .and_then(|i| dict.location_table.get(i))
+                .and_then(|i| Some((i, dict.location_table.get(i)?)))
                 .ok_or_else(|| {
                     DecodeError::Parse(format!(
                         "location_table index {loc_idx} out of bounds at stack {stack_index} frame {frame_pos} (table has {} entries)",
@@ -264,11 +304,11 @@ fn transform_profiles_request(
                         "location index {loc_idx} has neither lines nor an address at stack {stack_index} frame {frame_pos}"
                     )));
                 }
-                frames.push(std::borrow::Cow::Owned(format!("0x{:x}", loc.address)));
+                resolved.push(frames.unnamed(location, loc.address));
             }
 
             for line in &loc.lines {
-                if frames.len() == MAX_FRAMES {
+                if resolved.len() == MAX_FRAMES {
                     break 'locations;
                 }
                 let func = usize::try_from(line.function_index)
@@ -280,23 +320,23 @@ fn transform_profiles_request(
                             line.function_index, dict.function_table.len()
                         ))
                     })?;
-                let name = usize::try_from(func.name_strindex)
+                let (string, name) = usize::try_from(func.name_strindex)
                     .ok()
-                    .and_then(|i| string_table.get(i).copied())
+                    .and_then(|i| Some((i, *dict.string_table.get(i)?)))
                     .ok_or_else(|| {
                         DecodeError::Parse(format!(
                             "string_table index {} out of bounds for function name at stack {stack_index} frame {frame_pos} (table has {} entries)",
-                            func.name_strindex, string_table.len()
+                            func.name_strindex, dict.string_table.len()
                         ))
                     })?;
-                frames.push(std::borrow::Cow::Borrowed(name));
+                resolved.push(frames.named(string, name));
             }
-            if frames.len() >= MAX_FRAMES {
+            if resolved.len() >= MAX_FRAMES {
                 break;
             }
         }
-        frames.reverse();
-        Ok(frames)
+        resolved.reverse();
+        Ok(resolved)
     }
 
     fn resolve_link(
@@ -399,9 +439,17 @@ fn transform_profiles_request(
                     None => (String::new(), ""),
                 };
 
+                let row_profile = rows.add_profile(&Profile {
+                    id: pid,
+                    service_name,
+                    profile_type: &ptype,
+                    unit: punit,
+                    resource_attributes: res_attrs_json.as_deref(),
+                });
+
                 for sample in &profile.samples {
                     let sample = sample?;
-                    let stack = resolve_stack(sample.stack_index, &dict, string_table)?;
+                    let stack = resolve_stack(sample.stack_index, &dict, &mut frames)?;
                     let link = resolve_link(sample.link_index, &dict)?;
                     let labels = resolve_attrs(&sample.attribute_indices)?;
                     let labels = (!labels.is_empty()).then(|| labels.to_json());
@@ -413,16 +461,12 @@ fn transform_profiles_request(
                         .chain(sample.values.iter().copied());
 
                     for val in sample_values {
-                        rows.push(Row {
-                            profile_id: pid,
-                            link: link.as_ref(),
-                            service_name,
+                        rows.push(&Row {
+                            profile: row_profile,
                             timestamp_us: ts_us,
-                            profile_type: &ptype,
+                            link: link.as_ref(),
                             stack: &stack,
                             value: val,
-                            unit: punit,
-                            resource_attributes: res_attrs_json.as_deref(),
                             labels: labels.as_deref(),
                         });
                     }
@@ -431,7 +475,7 @@ fn transform_profiles_request(
         }
     }
 
-    rows.finish()
+    rows.finish(&frames.text)
 }
 
 #[cfg(test)]

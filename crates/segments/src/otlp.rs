@@ -2,10 +2,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayBuilder, ArrayRef, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
+    ArrayBuilder, ArrayRef, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
     StringViewBuilder, TimestampMicrosecondBuilder, UInt32Array, UInt32Builder,
 };
-use arrow::compute::take;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
@@ -19,7 +18,7 @@ use sigiro_otlp::lazy_oneof::{exemplar, metric::Data, number_data_point};
 use sigiro_otlp::logs::v1::LogRecordLazyView;
 use sigiro_otlp::metrics::v1::{
     ExemplarLazyView, ExponentialHistogramDataPointLazyView, HistogramDataPointLazyView,
-    NumberDataPointLazyView,
+    MetricLazyView, NumberDataPointLazyView,
 };
 use sigiro_otlp::resource::v1::ResourceLazyView;
 use sigiro_otlp::trace::v1::{
@@ -31,7 +30,7 @@ use crate::attributes::{
     Attributes, Value, decode_attributes, write_double, write_hex, write_int, write_text,
 };
 use crate::span_values::SpanValueBuilders;
-use crate::{timestamp_builder, timestamp_field};
+use crate::{repeat, timestamp_builder, timestamp_field};
 
 #[inline]
 fn nanos_to_micros(nanos: i64) -> i64 {
@@ -213,15 +212,14 @@ impl Origins {
 
     /// The columns of the records whose origins are `records`.
     fn columns(&self, records: &UInt32Array) -> Result<OriginColumns, ArrowError> {
-        let column = |origins: &StringViewBuilder| take(&origins.finish_cloned(), records, None);
         Ok(OriginColumns {
-            service_name: column(&self.service_name)?,
-            service_namespace: column(&self.service_namespace)?,
-            service_instance_id: column(&self.service_instance_id)?,
-            resource_attributes: column(&self.resource_attributes)?,
-            scope_name: column(&self.scope_name)?,
-            scope_version: column(&self.scope_version)?,
-            scope_attributes: column(&self.scope_attributes)?,
+            service_name: repeat(&self.service_name, records)?,
+            service_namespace: repeat(&self.service_namespace, records)?,
+            service_instance_id: repeat(&self.service_instance_id, records)?,
+            resource_attributes: repeat(&self.resource_attributes, records)?,
+            scope_name: repeat(&self.scope_name, records)?,
+            scope_version: repeat(&self.scope_version, records)?,
+            scope_attributes: repeat(&self.scope_attributes, records)?,
         })
     }
 }
@@ -536,6 +534,7 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
         }
     })?;
     let mut origins = Origins::default();
+    let mut metrics = Metrics::default();
     let mut gauge = GaugeBuilders::new();
     let mut sum = SumBuilders::new();
     let mut histogram = HistogramBuilders::new();
@@ -551,9 +550,7 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
             for metric in &scope_metrics.metrics {
                 let metric = metric?;
                 let ctx = MetricContext {
-                    name: metric.name,
-                    description: metric.description,
-                    unit: metric.unit,
+                    metric: metrics.add(&metric),
                     origin,
                 };
                 match &metric.data {
@@ -599,10 +596,10 @@ pub fn transform_metrics(bytes: &[u8], format: InputFormat) -> Result<MetricBatc
     }
 
     Ok(MetricBatches {
-        gauge: gauge.finish(&origins)?,
-        sum: sum.finish(&origins)?,
-        histogram: histogram.finish(&origins)?,
-        exp_histogram: exp_histogram.finish(&origins)?,
+        gauge: gauge.finish(&origins, &metrics)?,
+        sum: sum.finish(&origins, &metrics)?,
+        histogram: histogram.finish(&origins, &metrics)?,
+        exp_histogram: exp_histogram.finish(&origins, &metrics)?,
         skipped,
     })
 }
@@ -673,9 +670,9 @@ fn gauge_schema() -> Schema {
     Schema::new(vec![
         timestamp_field("timestamp"),
         timestamp_field("start_timestamp"),
-        Field::new("metric_name", DataType::Utf8, false),
-        Field::new("metric_description", DataType::Utf8, false),
-        Field::new("metric_unit", DataType::Utf8, false),
+        Field::new("metric_name", DataType::Utf8View, false),
+        Field::new("metric_description", DataType::Utf8View, false),
+        Field::new("metric_unit", DataType::Utf8View, false),
         Field::new("value", DataType::Float64, false),
         Field::new("service_name", DataType::Utf8View, false),
         Field::new("service_namespace", DataType::Utf8View, true),
@@ -694,9 +691,9 @@ fn sum_schema() -> Schema {
     Schema::new(vec![
         timestamp_field("timestamp"),
         timestamp_field("start_timestamp"),
-        Field::new("metric_name", DataType::Utf8, false),
-        Field::new("metric_description", DataType::Utf8, false),
-        Field::new("metric_unit", DataType::Utf8, false),
+        Field::new("metric_name", DataType::Utf8View, false),
+        Field::new("metric_description", DataType::Utf8View, false),
+        Field::new("metric_unit", DataType::Utf8View, false),
         Field::new("value", DataType::Float64, false),
         Field::new("service_name", DataType::Utf8View, false),
         Field::new("service_namespace", DataType::Utf8View, true),
@@ -717,9 +714,9 @@ fn histogram_schema() -> Schema {
     Schema::new(vec![
         timestamp_field("timestamp"),
         timestamp_field("start_timestamp"),
-        Field::new("metric_name", DataType::Utf8, false),
-        Field::new("metric_description", DataType::Utf8, false),
-        Field::new("metric_unit", DataType::Utf8, false),
+        Field::new("metric_name", DataType::Utf8View, false),
+        Field::new("metric_description", DataType::Utf8View, false),
+        Field::new("metric_unit", DataType::Utf8View, false),
         Field::new("count", DataType::Int64, false),
         Field::new("sum", DataType::Float64, true),
         Field::new("min", DataType::Float64, true),
@@ -744,9 +741,9 @@ fn exp_histogram_schema() -> Schema {
     Schema::new(vec![
         timestamp_field("timestamp"),
         timestamp_field("start_timestamp"),
-        Field::new("metric_name", DataType::Utf8, false),
-        Field::new("metric_description", DataType::Utf8, false),
-        Field::new("metric_unit", DataType::Utf8, false),
+        Field::new("metric_name", DataType::Utf8View, false),
+        Field::new("metric_description", DataType::Utf8View, false),
+        Field::new("metric_unit", DataType::Utf8View, false),
         Field::new("count", DataType::Int64, false),
         Field::new("sum", DataType::Float64, true),
         Field::new("min", DataType::Float64, true),
@@ -982,19 +979,51 @@ impl Default for LogBuilders {
     }
 }
 
-struct MetricContext<'a> {
-    name: &'a str,
-    description: &'a str,
-    unit: &'a str,
+/// The columns every point of a metric shares, kept like [`Origins`].
+#[derive(Default)]
+struct Metrics {
+    name: StringViewBuilder,
+    description: StringViewBuilder,
+    unit: StringViewBuilder,
+}
+
+/// Which row of [`Metrics`] a point came from.
+type MetricIndex = u32;
+
+struct MetricColumns {
+    name: ArrayRef,
+    description: ArrayRef,
+    unit: ArrayRef,
+}
+
+impl Metrics {
+    fn add(&mut self, metric: &MetricLazyView<'_>) -> MetricIndex {
+        let index = self.name.len() as MetricIndex;
+        self.name.append_value(metric.name);
+        self.description.append_value(metric.description);
+        self.unit.append_value(metric.unit);
+        index
+    }
+
+    /// The columns of the points whose metrics are `points`.
+    fn columns(&self, points: &UInt32Array) -> Result<MetricColumns, ArrowError> {
+        Ok(MetricColumns {
+            name: repeat(&self.name, points)?,
+            description: repeat(&self.description, points)?,
+            unit: repeat(&self.unit, points)?,
+        })
+    }
+}
+
+struct MetricContext {
+    metric: MetricIndex,
     origin: OriginIndex,
 }
 
 struct GaugeBuilders {
     timestamp: TimestampMicrosecondBuilder,
     start_timestamp: TimestampMicrosecondBuilder,
-    metric_name: StringBuilder,
-    metric_description: StringBuilder,
-    metric_unit: StringBuilder,
+    metrics: UInt32Builder,
     value: Float64Builder,
     origins: UInt32Builder,
     metric_attributes: StringBuilder,
@@ -1007,9 +1036,7 @@ impl GaugeBuilders {
         Self {
             timestamp: timestamp_builder(),
             start_timestamp: timestamp_builder(),
-            metric_name: StringBuilder::new(),
-            metric_description: StringBuilder::new(),
-            metric_unit: StringBuilder::new(),
+            metrics: UInt32Builder::new(),
             value: Float64Builder::new(),
             origins: UInt32Builder::new(),
             metric_attributes: StringBuilder::new(),
@@ -1021,7 +1048,7 @@ impl GaugeBuilders {
     fn append(
         &mut self,
         point: &NumberDataPointLazyView<'_>,
-        ctx: &MetricContext<'_>,
+        ctx: &MetricContext,
     ) -> Result<bool, DecodeError> {
         let val = match &point.value {
             Some(number_data_point::Value::AsInt(i)) => *i as f64,
@@ -1049,9 +1076,7 @@ impl GaugeBuilders {
 
         self.timestamp.append_value(nanos_to_micros(time));
         self.start_timestamp.append_value(nanos_to_micros(start));
-        self.metric_name.append_value(ctx.name);
-        self.metric_description.append_value(ctx.description);
-        self.metric_unit.append_value(ctx.unit);
+        self.metrics.append_value(ctx.metric);
         self.value.append_value(val);
 
         self.origins.append_value(ctx.origin);
@@ -1064,19 +1089,23 @@ impl GaugeBuilders {
         Ok(true)
     }
 
-    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
-        let metric_name = self.metric_name.finish();
-        if metric_name.len() == 0 {
+    fn finish(
+        mut self,
+        origins: &Origins,
+        metrics: &Metrics,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        if self.metrics.is_empty() {
             return Ok(None);
         }
+        let metrics = metrics.columns(&self.metrics.finish())?;
         let schema = gauge_schema();
         let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
-            Arc::new(metric_name),
-            Arc::new(self.metric_description.finish()),
-            Arc::new(self.metric_unit.finish()),
+            metrics.name,
+            metrics.description,
+            metrics.unit,
             Arc::new(self.value.finish()),
             origins.service_name,
             origins.service_namespace,
@@ -1096,9 +1125,7 @@ impl GaugeBuilders {
 struct SumBuilders {
     timestamp: TimestampMicrosecondBuilder,
     start_timestamp: TimestampMicrosecondBuilder,
-    metric_name: StringBuilder,
-    metric_description: StringBuilder,
-    metric_unit: StringBuilder,
+    metrics: UInt32Builder,
     value: Float64Builder,
     origins: UInt32Builder,
     metric_attributes: StringBuilder,
@@ -1113,9 +1140,7 @@ impl SumBuilders {
         Self {
             timestamp: timestamp_builder(),
             start_timestamp: timestamp_builder(),
-            metric_name: StringBuilder::new(),
-            metric_description: StringBuilder::new(),
-            metric_unit: StringBuilder::new(),
+            metrics: UInt32Builder::new(),
             value: Float64Builder::new(),
             origins: UInt32Builder::new(),
             metric_attributes: StringBuilder::new(),
@@ -1129,7 +1154,7 @@ impl SumBuilders {
     fn append(
         &mut self,
         point: &NumberDataPointLazyView<'_>,
-        ctx: &MetricContext<'_>,
+        ctx: &MetricContext,
         temporality: i32,
         monotonic: bool,
     ) -> Result<bool, DecodeError> {
@@ -1159,9 +1184,7 @@ impl SumBuilders {
 
         self.timestamp.append_value(nanos_to_micros(time));
         self.start_timestamp.append_value(nanos_to_micros(start));
-        self.metric_name.append_value(ctx.name);
-        self.metric_description.append_value(ctx.description);
-        self.metric_unit.append_value(ctx.unit);
+        self.metrics.append_value(ctx.metric);
         self.value.append_value(val);
 
         self.origins.append_value(ctx.origin);
@@ -1176,19 +1199,23 @@ impl SumBuilders {
         Ok(true)
     }
 
-    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
-        let metric_name = self.metric_name.finish();
-        if metric_name.len() == 0 {
+    fn finish(
+        mut self,
+        origins: &Origins,
+        metrics: &Metrics,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        if self.metrics.is_empty() {
             return Ok(None);
         }
+        let metrics = metrics.columns(&self.metrics.finish())?;
         let schema = sum_schema();
         let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
-            Arc::new(metric_name),
-            Arc::new(self.metric_description.finish()),
-            Arc::new(self.metric_unit.finish()),
+            metrics.name,
+            metrics.description,
+            metrics.unit,
             Arc::new(self.value.finish()),
             origins.service_name,
             origins.service_namespace,
@@ -1210,9 +1237,7 @@ impl SumBuilders {
 struct HistogramBuilders {
     timestamp: TimestampMicrosecondBuilder,
     start_timestamp: TimestampMicrosecondBuilder,
-    metric_name: StringBuilder,
-    metric_description: StringBuilder,
-    metric_unit: StringBuilder,
+    metrics: UInt32Builder,
     count: Int64Builder,
     sum: Float64Builder,
     min: Float64Builder,
@@ -1231,9 +1256,7 @@ impl HistogramBuilders {
         Self {
             timestamp: timestamp_builder(),
             start_timestamp: timestamp_builder(),
-            metric_name: StringBuilder::new(),
-            metric_description: StringBuilder::new(),
-            metric_unit: StringBuilder::new(),
+            metrics: UInt32Builder::new(),
             count: Int64Builder::new(),
             sum: Float64Builder::new(),
             min: Float64Builder::new(),
@@ -1251,7 +1274,7 @@ impl HistogramBuilders {
     fn append(
         &mut self,
         point: &HistogramDataPointLazyView<'_>,
-        ctx: &MetricContext<'_>,
+        ctx: &MetricContext,
         temporality: i32,
     ) -> Result<(), DecodeError> {
         let time = i64::try_from(point.time_unix_nano).map_err(|_| {
@@ -1269,9 +1292,7 @@ impl HistogramBuilders {
 
         self.timestamp.append_value(nanos_to_micros(time));
         self.start_timestamp.append_value(nanos_to_micros(start));
-        self.metric_name.append_value(ctx.name);
-        self.metric_description.append_value(ctx.description);
-        self.metric_unit.append_value(ctx.unit);
+        self.metrics.append_value(ctx.metric);
         self.count.append_value(point.count as i64);
 
         if let Some(s) = point.sum {
@@ -1308,19 +1329,23 @@ impl HistogramBuilders {
         Ok(())
     }
 
-    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
-        let metric_name = self.metric_name.finish();
-        if metric_name.len() == 0 {
+    fn finish(
+        mut self,
+        origins: &Origins,
+        metrics: &Metrics,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        if self.metrics.is_empty() {
             return Ok(None);
         }
+        let metrics = metrics.columns(&self.metrics.finish())?;
         let schema = histogram_schema();
         let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
-            Arc::new(metric_name),
-            Arc::new(self.metric_description.finish()),
-            Arc::new(self.metric_unit.finish()),
+            metrics.name,
+            metrics.description,
+            metrics.unit,
             Arc::new(self.count.finish()),
             Arc::new(self.sum.finish()),
             Arc::new(self.min.finish()),
@@ -1346,9 +1371,7 @@ impl HistogramBuilders {
 struct ExpHistogramBuilders {
     timestamp: TimestampMicrosecondBuilder,
     start_timestamp: TimestampMicrosecondBuilder,
-    metric_name: StringBuilder,
-    metric_description: StringBuilder,
-    metric_unit: StringBuilder,
+    metrics: UInt32Builder,
     count: Int64Builder,
     sum: Float64Builder,
     min: Float64Builder,
@@ -1372,9 +1395,7 @@ impl ExpHistogramBuilders {
         Self {
             timestamp: timestamp_builder(),
             start_timestamp: timestamp_builder(),
-            metric_name: StringBuilder::new(),
-            metric_description: StringBuilder::new(),
-            metric_unit: StringBuilder::new(),
+            metrics: UInt32Builder::new(),
             count: Int64Builder::new(),
             sum: Float64Builder::new(),
             min: Float64Builder::new(),
@@ -1397,7 +1418,7 @@ impl ExpHistogramBuilders {
     fn append(
         &mut self,
         point: &ExponentialHistogramDataPointLazyView<'_>,
-        ctx: &MetricContext<'_>,
+        ctx: &MetricContext,
         temporality: i32,
     ) -> Result<(), DecodeError> {
         let time = i64::try_from(point.time_unix_nano).map_err(|_| {
@@ -1415,9 +1436,7 @@ impl ExpHistogramBuilders {
 
         self.timestamp.append_value(nanos_to_micros(time));
         self.start_timestamp.append_value(nanos_to_micros(start));
-        self.metric_name.append_value(ctx.name);
-        self.metric_description.append_value(ctx.description);
-        self.metric_unit.append_value(ctx.unit);
+        self.metrics.append_value(ctx.metric);
         self.count.append_value(point.count as i64);
 
         if let Some(s) = point.sum {
@@ -1471,19 +1490,23 @@ impl ExpHistogramBuilders {
         Ok(())
     }
 
-    fn finish(mut self, origins: &Origins) -> Result<Option<RecordBatch>, ArrowError> {
-        let metric_name = self.metric_name.finish();
-        if metric_name.len() == 0 {
+    fn finish(
+        mut self,
+        origins: &Origins,
+        metrics: &Metrics,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        if self.metrics.is_empty() {
             return Ok(None);
         }
+        let metrics = metrics.columns(&self.metrics.finish())?;
         let schema = exp_histogram_schema();
         let origins = origins.columns(&self.origins.finish())?;
         let arrays: Vec<arrow::array::ArrayRef> = vec![
             Arc::new(self.timestamp.finish()),
             Arc::new(self.start_timestamp.finish()),
-            Arc::new(metric_name),
-            Arc::new(self.metric_description.finish()),
-            Arc::new(self.metric_unit.finish()),
+            metrics.name,
+            metrics.description,
+            metrics.unit,
             Arc::new(self.count.finish()),
             Arc::new(self.sum.finish()),
             Arc::new(self.min.finish()),
