@@ -458,6 +458,65 @@ async fn shutdown_reports_a_writer_that_ignores_the_interrupt() {
     );
 }
 
+/// Commits of `rows` log records with 20 KB bodies, few enough to be inlined.
+fn long_logs(project: &str, rows: usize) -> IngestMsg {
+    let body = "a long prompt ".repeat(1_460);
+    logs(project, &vec![body.as_str(); rows])
+}
+
+fn inlined_rows(conn: &Connection) -> u64 {
+    crate::storage_health::catalog_counts(conn).unwrap().1
+}
+
+/// One table whose inlined rows did not fit in memory failed every checkpoint from then on, so all
+/// tables stayed inlined, grew, and made every query slow.
+#[test]
+fn a_checkpoint_writes_out_inlined_rows_that_do_not_fit_in_the_ingest_memory() {
+    let (_dir, pool) = local_pool();
+    let conn = pool.create_project_writer("p").unwrap();
+    let mut tables = Tables::new(conn, InliningLimits::CATALOG);
+    for _ in 0..8 {
+        tables.commit(&[(&long_logs("p", 400), None)]).unwrap();
+    }
+    let conn = tables.into_connection();
+    let limit = || conn.execute_batch("SET memory_limit = '100MB'").unwrap();
+    limit();
+    let whole = conn.execute_batch("CALL ducklake_flush_inlined_data('lake')");
+    assert!(
+        whole.unwrap_err().to_string().contains("Out of Memory"),
+        "the rows must not fit, or this tests nothing"
+    );
+
+    let outcome = run_checkpoint(&conn, 64);
+
+    assert!(matches!(outcome, CheckpointOutcome::Done), "{outcome:?}");
+    assert_eq!(inlined_rows(&conn), 0);
+    let restored: String = conn
+        .query_row("SELECT current_setting('memory_limit')", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(restored, "244.1 MiB", "the ingest limit is back");
+    pool.return_writer("p", conn);
+    assert_eq!(stored_logs(&pool, "p"), 3200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_many_inlined_bytes_is_written_out_before_the_hourly_checkpoint() {
+    let (_dir, pool) = local_pool();
+    let router = router(&pool, Duration::from_secs(60));
+    router.send(logs("p", &["short"]), None).await.unwrap();
+    for _ in 0..INLINED_BYTES.div_ceil(400 * 20_000) {
+        router.send(long_logs("p", 400), None).await.unwrap();
+    }
+    router.shutdown_and_wait().await.unwrap();
+
+    let conn = pool.create_project_writer("p").unwrap();
+    assert!(inlined_rows(&conn) < 1000, "{} rows", inlined_rows(&conn));
+    pool.return_writer("p", conn);
+    assert_eq!(stored_logs(&pool, "p"), 2001);
+}
+
 #[test]
 fn bounded_maintenance_merges_a_lake_with_too_many_files_in_batches() {
     let (_dir, pool) = local_pool();

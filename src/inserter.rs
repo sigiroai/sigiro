@@ -94,6 +94,11 @@ pub enum RouterError {
 /// size of one DuckLake snapshot and of the writer's in-flight data.
 const GROUP_COMMIT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Inlined bytes of one table that are written to Parquet without waiting for the hourly
+/// checkpoint. Rows are inlined by count, so a table of long log bodies can reach hundreds of
+/// megabytes in an hour, and writing them out takes about three times their size in memory.
+const INLINED_BYTES: usize = 32 * 1024 * 1024;
+
 /// How long a request waits for queued-bytes permits before it is rejected.
 const QUEUE_WAIT: Duration = Duration::from_secs(2);
 
@@ -876,6 +881,13 @@ impl Writer {
             if maintenance.is_due(now) {
                 let step = self.activity.begin(Step::Maintenance);
                 maintenance.checkpoint(&self.project_id, &tables.conn, &self.health);
+                tables.inlined_bytes.clear();
+                drop(step);
+                refresh_health();
+                last_refresh = Instant::now();
+            } else if tables.has_large_tables() {
+                let step = self.activity.begin(Step::Maintenance);
+                tables.flush_large_tables();
                 drop(step);
                 refresh_health();
                 last_refresh = Instant::now();
@@ -1225,6 +1237,7 @@ const IDLE_MERGE_BUDGET: Duration = Duration::from_secs(10);
 /// process may open still converges, one batch per attempt (#228).
 fn run_checkpoint(conn: &Connection, merge_files: u64) -> CheckpointOutcome {
     let full = with_threads(conn, CHECKPOINT_THREADS, || {
+        flush_inlined(conn)?;
         conn.execute_batch("CHECKPOINT lake;")
             .context("DuckLake CHECKPOINT failed")
     });
@@ -1251,7 +1264,7 @@ fn bounded_maintenance(conn: &Connection, merge_files: u64, budget: Duration) ->
         conn.execute_batch(sql)
             .with_context(|| format!("{sql} failed"))
     };
-    step("CALL ducklake_flush_inlined_data('lake')")?;
+    let flushed = flush_inlined(conn);
     let merge =
         format!("CALL ducklake_merge_adjacent_files('lake', max_compacted_files => {merge_files})");
     let deadline = Instant::now() + budget;
@@ -1264,7 +1277,72 @@ fn bounded_maintenance(conn: &Connection, merge_files: u64, budget: Duration) ->
         }
         files = after;
     }
-    step("CALL ducklake_cleanup_old_files('lake')")
+    step("CALL ducklake_cleanup_old_files('lake')")?;
+    flushed
+}
+
+/// Write every table's inlined rows to Parquet. DuckLake reads all of a table's inlined rows into
+/// memory to do it, and does it for the whole catalog in one call, so one table that does not fit
+/// would keep every other table's rows inlined too. They would then grow without end, and every
+/// query scans them. When memory runs out, write the tables one at a time instead.
+fn flush_inlined(conn: &Connection) -> Result<()> {
+    let whole = conn
+        .execute_batch("CALL ducklake_flush_inlined_data('lake')")
+        .context("failed to write inlined rows");
+    match whole {
+        Err(error) if is_out_of_memory(&error) => {}
+        result => return result,
+    }
+    let tables: Vec<String> = conn
+        .prepare("SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<duckdb::Result<_>>()
+        .context("failed to list the tables to flush")?;
+    let failures: Vec<String> = tables
+        .iter()
+        .filter_map(|table| flush_table(conn, table).err())
+        .map(|error| format!("{error:#}"))
+        .collect();
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+    Ok(())
+}
+
+/// Write one table's inlined rows to Parquet, with more memory if they need it.
+fn flush_table(conn: &Connection, table: &str) -> Result<()> {
+    let flush = || {
+        conn.execute_batch(&format!(
+            "CALL ducklake_flush_inlined_data('lake', table_name => '{table}');"
+        ))
+        .with_context(|| format!("failed to write the inlined rows of {table}"))
+    };
+    match flush() {
+        Err(error) if is_out_of_memory(&error) => {
+            tracing::warn!(
+                table,
+                "inlined rows do not fit in memory; retrying with the query memory too"
+            );
+            with_query_memory(conn, flush)
+        }
+        result => result,
+    }
+}
+
+fn is_out_of_memory(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Out of Memory")
+}
+
+/// Run `f` with the project's query memory limit added to this ingest instance's, then restore it.
+/// The sum is what the pool already sets aside for the project.
+fn with_query_memory<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let bytes = crate::config::project_memory_bytes()?;
+    let ingest = crate::config::duckdb_ingest_memory_limit()?;
+    conn.execute_batch(&format!("SET memory_limit = '{bytes}B';"))
+        .context("failed to raise the DuckDB memory limit")?;
+    let result = f();
+    if let Err(error) = conn.execute_batch(&format!("SET memory_limit = '{ingest}';")) {
+        tracing::error!("failed to restore the DuckDB memory limit to {ingest}: {error}");
+    }
+    result
 }
 
 /// Run `f` with DuckDB's thread count lowered to at most `threads`, then
@@ -1292,6 +1370,8 @@ fn with_threads<T>(conn: &Connection, threads: i64, f: impl FnOnce() -> Result<T
 struct Tables {
     conn: Connection,
     table_names: BTreeMap<SignalTable, String>,
+    /// Bytes each table has inlined since they were last written to Parquet.
+    inlined_bytes: BTreeMap<SignalTable, usize>,
     /// `sigiro_ingest_batches`: the committed request keys.
     requests_table: String,
     next_request_prune: Instant,
@@ -1312,6 +1392,7 @@ impl Tables {
         Self {
             conn,
             table_names,
+            inlined_bytes: BTreeMap::new(),
             requests_table: format!("{}sigiro_ingest_batches", ProjectPool::prefix()),
             next_request_prune: Instant::now(),
             inlining,
@@ -1381,8 +1462,45 @@ impl Tables {
         let result = self.append_all(&batches, &new_keys);
         if result.is_err() {
             self.stored_values.forget(&new_values);
+        } else {
+            self.count_inlined(&batches);
         }
         result.map(|written| Written { retries, ..written })
+    }
+
+    fn count_inlined(&mut self, batches: &BTreeMap<SignalTable, Vec<RecordBatch>>) {
+        for (table, batches) in batches {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            if rows <= self.inlining.for_table(*table) {
+                let bytes: usize = batches.iter().map(|b| batch_bytes(b, written_bytes)).sum();
+                *self.inlined_bytes.entry(*table).or_default() += bytes;
+            }
+        }
+    }
+
+    /// Write out the tables whose inlined rows have reached [`INLINED_BYTES`]. A failure is left to
+    /// the next checkpoint, which reports it.
+    fn flush_large_tables(&mut self) {
+        let large: Vec<SignalTable> = self
+            .inlined_bytes
+            .iter()
+            .filter(|(_, bytes)| **bytes >= INLINED_BYTES)
+            .map(|(table, _)| *table)
+            .collect();
+        for table in large {
+            self.inlined_bytes.remove(&table);
+            let name = &self.table_names[&table];
+            let bare = name.strip_prefix("lake.").unwrap_or(name);
+            if let Err(error) = flush_table(&self.conn, bare) {
+                tracing::warn!("{error:#}");
+            }
+        }
+    }
+
+    fn has_large_tables(&self) -> bool {
+        self.inlined_bytes
+            .values()
+            .any(|bytes| *bytes >= INLINED_BYTES)
     }
 
     /// Roll back a transaction an earlier commit left open. Its `ROLLBACK` can
@@ -1683,9 +1801,7 @@ fn append_batches(conn: &Connection, table: &str, batches: &[RecordBatch]) -> Re
 
 /// The size of an ingest request, as `measure` sizes its columns.
 fn msg_bytes(msg: &IngestMsg, measure: fn(&dyn Array) -> usize) -> usize {
-    let batch_bytes = |batch: &RecordBatch| -> usize {
-        batch.columns().iter().map(|c| measure(c.as_ref())).sum()
-    };
+    let batch_bytes = |batch| batch_bytes(batch, measure);
     match msg {
         IngestMsg::Traces { batch, values, .. } => batch_bytes(batch) + batch_bytes(values),
         IngestMsg::Logs { batch, .. } | IngestMsg::Profiles { batch, .. } => batch_bytes(batch),
@@ -1693,6 +1809,10 @@ fn msg_bytes(msg: &IngestMsg, measure: fn(&dyn Array) -> usize) -> usize {
             .map(|(_, batch)| batch_bytes(batch))
             .sum(),
     }
+}
+
+fn batch_bytes(batch: &RecordBatch, measure: fn(&dyn Array) -> usize) -> usize {
+    batch.columns().iter().map(|c| measure(c.as_ref())).sum()
 }
 
 /// The memory a column holds: its data, validity and offsets or views.

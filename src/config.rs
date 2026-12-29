@@ -98,13 +98,20 @@ static DUCKDB_TOTAL_MEMORY_LIMIT: Envar<String> =
         EnvarDef::Default(String::new())
     });
 
+/// What one open project's two DuckDB databases may use together.
+pub(crate) fn project_memory_bytes() -> Result<u64> {
+    Ok(
+        parse_memory_bytes(&duckdb_memory_limit()?)
+            .context("invalid SIGIRO_DUCKDB_MEMORY_LIMIT")?
+            + parse_memory_bytes(&duckdb_ingest_memory_limit()?)
+                .context("invalid SIGIRO_DUCKDB_INGEST_MEMORY_LIMIT")?,
+    )
+}
+
 /// Projects whose DuckDB memory limits fit inside the total budget, at least
 /// one and at most `ceiling`.
 pub fn max_open_projects(ceiling: usize) -> Result<usize> {
-    let per_project = parse_memory_bytes(&duckdb_memory_limit()?)
-        .context("invalid SIGIRO_DUCKDB_MEMORY_LIMIT")?
-        + parse_memory_bytes(&duckdb_ingest_memory_limit()?)
-            .context("invalid SIGIRO_DUCKDB_INGEST_MEMORY_LIMIT")?;
+    let per_project = project_memory_bytes()?;
     let configured = DUCKDB_TOTAL_MEMORY_LIMIT.value()?;
     let total = if configured.trim().is_empty() {
         default_total_memory().unwrap_or(per_project)
