@@ -3,8 +3,7 @@
 //! Every signal stores attributes as JSON text, for each row, so this runs more often than
 //! anything else in ingest.
 
-use serde::ser::{Serialize, SerializeMap, Serializer};
-use sigiro_otlp::buffa::{DecodeError, LazyRepeatedView};
+use sigiro_otlp::buffa::{DecodeError, LazyMessageFieldView, LazyRepeatedView, types};
 use sigiro_otlp::common::v1::{AnyValueLazyView, KeyValueLazyView};
 use sigiro_otlp::lazy_oneof::any_value::Value as Encoded;
 
@@ -47,20 +46,125 @@ impl<'a> Value<'a> {
             }
         }))
     }
-}
 
-impl Serialize for Value<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Str(s) => serializer.serialize_str(s),
-            Self::Bool(b) => serializer.serialize_bool(*b),
-            Self::Int(i) => serializer.serialize_i64(*i),
-            Self::Double(d) => serializer.serialize_f64(*d),
-            Self::Bytes(bytes) => serializer.serialize_str(&const_hex::encode(bytes)),
-            Self::Array(items) => serializer.collect_seq(items),
-            Self::Map(attributes) => attributes.serialize(serializer),
+    /// A field holding one scalar, as nearly all do, without building the generated views, which
+    /// cost more than reading it. `None` leaves anything else, and anything wrong, to them.
+    #[inline]
+    pub(crate) fn scalar(field: &LazyMessageFieldView<'a, AnyValueLazyView<'a>>) -> Option<Self> {
+        match field.fragments() {
+            [value] => Self::scalar_in(value),
+            _ => None,
         }
     }
+
+    #[inline(always)]
+    fn scalar_in(value: &'a [u8]) -> Option<Self> {
+        let (tag, mut rest) = value.split_first()?;
+        let value = match tag {
+            0x0a => Self::Str(types::borrow_str(&mut rest).ok()?),
+            0x10 => Self::Bool(types::decode_bool(&mut rest).ok()?),
+            0x18 => Self::Int(types::decode_int64(&mut rest).ok()?),
+            0x21 => match types::decode_double(&mut rest).ok()? {
+                finite if finite.is_finite() => Self::Double(finite),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        rest.is_empty().then_some(value)
+    }
+
+    pub(crate) fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Str(s) => write_text(s, out),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(i) => write_int(*i, out),
+            Self::Double(d) => write_double(*d, out),
+            Self::Bytes(bytes) => write_hex(bytes, out),
+            Self::Array(items) => write_list(items, out, |item, out| item.write_json(out)),
+            Self::Map(attributes) => attributes.write_json(out),
+        }
+    }
+}
+
+/// `items` as a JSON array, each written by `write`.
+pub(crate) fn write_list<T>(
+    items: impl IntoIterator<Item = T>,
+    out: &mut String,
+    write: impl Fn(T, &mut String),
+) {
+    out.push('[');
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write(item, out);
+    }
+    out.push(']');
+}
+
+pub(crate) fn write_int(value: impl itoa::Integer, out: &mut String) {
+    out.push_str(itoa::Buffer::new().format(value));
+}
+
+/// `value` must be finite.
+pub(crate) fn write_double(value: f64, out: &mut String) {
+    out.push_str(zmij::Buffer::new().format_finite(value));
+}
+
+pub(crate) fn write_hex(bytes: &[u8], out: &mut String) {
+    out.push('"');
+    out.push_str(&const_hex::encode(bytes));
+    out.push('"');
+}
+
+/// `text` as a JSON string, the same as `serde_json` writes it. Text is mostly plain, so this
+/// copies whole plain runs.
+pub(crate) fn write_text(text: &str, out: &mut String) {
+    out.reserve(text.len() + text.len() / 8 + 2);
+    out.push('"');
+    let mut rest = text;
+    loop {
+        let (plain, tail) = rest.split_at(plain_prefix(rest.as_bytes()));
+        out.push_str(plain);
+        let Some(&escaped) = tail.as_bytes().first() else {
+            break;
+        };
+        match escaped {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            control => {
+                out.push_str("\\u00");
+                out.push_str(&const_hex::encode([control]));
+            }
+        }
+        rest = &tail[1..];
+    }
+    out.push('"');
+}
+
+/// How many bytes come before the first one JSON must escape: a control character, `"` or `\`.
+/// Tests eight bytes at a time; a byte's top bit ends up set in `found` when it must be escaped.
+fn plain_prefix(text: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const TOPS: u64 = ONES << 7;
+    let below = |word: u64, limit: u8| word.wrapping_sub(ONES * u64::from(limit)) & !word;
+    let (words, tail) = text.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let quote = below(word ^ (ONES * u64::from(b'"')), 1);
+        let backslash = below(word ^ (ONES * u64::from(b'\\')), 1);
+        let found = (below(word, 0x20) | quote | backslash) & TOPS;
+        if found != 0 {
+            return i * 8 + found.trailing_zeros() as usize / 8;
+        }
+    }
+    let plain = |b: &u8| *b >= 0x20 && *b != b'"' && *b != b'\\';
+    text.len() - tail.len() + tail.iter().take_while(|b| plain(b)).count()
 }
 
 /// The attributes JSON can hold, in the order sent.
@@ -69,15 +173,28 @@ pub(crate) fn decode_attributes<'a>(
     attributes: &LazyRepeatedView<'a, KeyValueLazyView<'a>>,
 ) -> Result<Vec<(&'a str, Value<'a>)>, DecodeError> {
     let mut members = Vec::with_capacity(attributes.len());
-    for attribute in attributes {
-        let attribute = attribute?;
-        if let Some(value) = attribute.value.get()?
+    for (index, &bytes) in attributes.raw_elements().iter().enumerate() {
+        if let Some(member) = scalar_attribute(bytes) {
+            members.push(member);
+        } else if let Some(attribute) = attributes.try_get(index)?
+            && let Some(value) = attribute.value.get()?
             && let Some(value) = Value::decode(&value)?
         {
             members.push((attribute.key, value));
         }
     }
     Ok(members)
+}
+
+/// A key and then a scalar, and nothing else; see [`Value::scalar`].
+#[inline]
+fn scalar_attribute(attribute: &[u8]) -> Option<(&str, Value<'_>)> {
+    let mut rest = attribute.strip_prefix(&[0x0a])?;
+    let key = types::borrow_str(&mut rest).ok()?;
+    let mut rest = rest.strip_prefix(&[0x12])?;
+    let value = types::borrow_bytes(&mut rest).ok()?;
+    let value = Value::scalar_in(value)?;
+    rest.is_empty().then_some((key, value))
 }
 
 /// Attributes as a JSON object: keys sorted, and the last of several equal keys kept.
@@ -112,17 +229,22 @@ impl<'a> Attributes<'a> {
     }
 
     pub(crate) fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+        let mut out = String::with_capacity(256);
+        self.write_json(&mut out);
+        out
     }
-}
 
-impl Serialize for Attributes<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (key, value) in &self.0 {
-            map.serialize_entry(key, value)?;
+    pub(crate) fn write_json(&self, out: &mut String) {
+        out.push('{');
+        for (index, (key, value)) in self.0.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_text(key, out);
+            out.push(':');
+            value.write_json(out);
         }
-        map.end()
+        out.push('}');
     }
 }
 
@@ -190,6 +312,83 @@ mod tests {
         assert_eq!(
             json(attributes),
             r#"{"array":["é\u001f",{"a":-0.0,"z":true}],"bytes":"00ff","double":1e+16,"index":-3,"int":-9223372036854775808,"map":{"a":-0.0,"z":true}}"#
+        );
+    }
+
+    /// Every byte value a string can hold, at every offset within a word and after every other
+    /// kind of byte.
+    #[test]
+    fn text_matches_serde_json() {
+        let json_text = |text: &str| {
+            let mut out = String::new();
+            write_text(text, &mut out);
+            out
+        };
+        let chars = (0u8..0x80).map(char::from).chain(['é', '日', '😀']);
+        for c in chars {
+            for before in ["", "\"", "\\", "\u{1f}", " ", "é", "\u{7f}"] {
+                for offset in 0..17 {
+                    let text = format!("{}{before}{c}plain{c}", "x".repeat(offset));
+                    assert_eq!(json_text(&text), serde_json::to_string(&text).unwrap());
+                }
+            }
+        }
+        assert_eq!(json_text(""), r#""""#);
+    }
+
+    /// The shortcut for scalars must agree with the generated views on every attribute, whole,
+    /// cut short, damaged in any byte, or followed by another one's fields.
+    #[test]
+    fn scalars_read_the_same_as_the_generated_views() {
+        let generated = |bytes: &[u8]| {
+            let attribute = KeyValueLazyView::decode_lazy(bytes).ok()?;
+            let value = attribute.value.get().ok()??;
+            let value = Value::decode(&value).ok()??;
+            let mut json = String::new();
+            value.write_json(&mut json);
+            Some((attribute.key.to_owned(), json))
+        };
+        let values = [
+            Sent::StringValue(String::new()),
+            Sent::StringValue("é plain".into()),
+            Sent::StringValue("long ".repeat(60)),
+            Sent::BoolValue(true),
+            Sent::IntValue(-1),
+            Sent::IntValue(300),
+            Sent::DoubleValue(-0.5),
+            Sent::DoubleValue(f64::NAN),
+            Sent::BytesValue(vec![1]),
+            Sent::StringValueStrindex(7),
+        ];
+        let sent: Vec<Vec<u8>> = values
+            .into_iter()
+            .flat_map(|value| [kv("", Some(value.clone())), kv("key", Some(value))])
+            .map(|attribute| attribute.encode_to_vec())
+            .collect();
+        let mut cases = sent.clone();
+        for bytes in &sent {
+            cases.extend((0..bytes.len()).map(|len| bytes[..len].to_vec()));
+            cases.extend(sent.iter().map(|next| [&bytes[..], next].concat()));
+            for at in 0..bytes.len() {
+                for flip in 1..=u8::MAX {
+                    let mut damaged = bytes.clone();
+                    damaged[at] ^= flip;
+                    cases.push(damaged);
+                }
+            }
+        }
+        let mut taken = 0;
+        for bytes in &cases {
+            if let Some((key, value)) = scalar_attribute(bytes) {
+                let mut json = String::new();
+                value.write_json(&mut json);
+                assert_eq!(generated(bytes), Some((key.to_owned(), json)), "{bytes:?}");
+                taken += 1;
+            }
+        }
+        assert!(
+            taken > sent.len() / 2,
+            "the shortcut took only {taken} cases"
         );
     }
 }

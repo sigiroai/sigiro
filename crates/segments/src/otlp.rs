@@ -25,7 +25,9 @@ use sigiro_otlp::trace::v1::{
     span::{EventLazyView, LinkLazyView},
 };
 
-use crate::attributes::{Attributes, Value, decode_attributes};
+use crate::attributes::{
+    Attributes, Value, decode_attributes, write_double, write_hex, write_int, write_text,
+};
 use crate::span_values::SpanValueBuilders;
 use crate::{timestamp_builder, timestamp_field};
 
@@ -178,6 +180,8 @@ impl Origin {
 }
 
 pub struct TraceBuilders {
+    /// Reused for each row's attributes.
+    json: String,
     timestamp: TimestampMicrosecondBuilder,
     end_timestamp: TimestampMicrosecondBuilder,
     duration: Int64Builder,
@@ -214,6 +218,7 @@ pub struct TraceBuilders {
 impl TraceBuilders {
     fn new(split_values: bool) -> Self {
         Self {
+            json: String::new(),
             values: split_values.then(SpanValueBuilders::default),
             clamped_spans: 0,
             span_attribute_refs: StringBuilder::new(),
@@ -309,19 +314,16 @@ impl TraceBuilders {
         self.scope_version
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
-        let attributes = decode_attributes(&span.attributes)?;
-        match &mut self.values {
-            None => self
-                .span_attributes
-                .append_value(Attributes::new(attributes).to_json()),
-            Some(values) => {
-                let (inline, refs) = values
-                    .split(attributes, nanos_to_micros(start))
-                    .map_err(DecodeError::Json)?;
-                self.span_attributes.append_value(inline);
-                self.span_attribute_refs.append_option(refs);
-            }
+        let mut attributes = decode_attributes(&span.attributes)?;
+        if let Some(values) = &mut self.values {
+            let refs = values
+                .split(&mut attributes, nanos_to_micros(start))
+                .map_err(DecodeError::Json)?;
+            self.span_attribute_refs.append_option(refs);
         }
+        self.json.clear();
+        Attributes::new(attributes).write_json(&mut self.json);
+        self.span_attributes.append_value(&self.json);
 
         self.events_json.append_value(events_to_json(&span.events)?);
         self.links_json.append_value(links_to_json(&span.links)?);
@@ -741,91 +743,80 @@ fn exp_histogram_schema() -> Schema {
 pub(crate) const UNKNOWN_SERVICE: &str = "unknown_service";
 
 /// JSON for a list of messages, or `[]` without decoding anything when there are none.
-fn list_to_json<'a, V: LazyMessageView<'a>, T: serde::Serialize>(
+fn list_to_json<'a, V: LazyMessageView<'a>>(
     messages: &LazyRepeatedView<'a, V>,
-    item: impl Fn(V) -> Result<T, DecodeError>,
+    write: impl Fn(V, &mut String) -> Result<(), DecodeError>,
 ) -> Result<String, DecodeError> {
-    if messages.is_empty() {
-        return Ok("[]".to_owned());
+    let mut out = "[".to_owned();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write(message?, &mut out)?;
     }
-    let mut items = Vec::with_capacity(messages.len());
-    for message in messages {
-        items.push(item(message?)?);
-    }
-    Ok(serde_json::to_string(&items)?)
+    out.push(']');
+    Ok(out)
 }
 
 fn events_to_json<'a>(
     events: &LazyRepeatedView<'a, EventLazyView<'a>>,
 ) -> Result<String, DecodeError> {
-    #[derive(serde::Serialize)]
-    struct Event<'a> {
-        attributes: Attributes<'a>,
-        name: &'a str,
-        time_unix_nano: u64,
-    }
-    list_to_json(events, |event| {
-        Ok(Event {
-            attributes: Attributes::decode(&event.attributes)?,
-            name: event.name,
-            time_unix_nano: event.time_unix_nano,
-        })
+    list_to_json(events, |event, out| {
+        out.push_str(r#"{"attributes":"#);
+        Attributes::decode(&event.attributes)?.write_json(out);
+        out.push_str(r#","name":"#);
+        write_text(event.name, out);
+        out.push_str(r#","time_unix_nano":"#);
+        write_int(event.time_unix_nano, out);
+        out.push('}');
+        Ok(())
     })
 }
 
 fn links_to_json<'a>(
     links: &LazyRepeatedView<'a, LinkLazyView<'a>>,
 ) -> Result<String, DecodeError> {
-    #[derive(serde::Serialize)]
-    struct Link<'a> {
-        attributes: Attributes<'a>,
-        span_id: String,
-        trace_id: String,
-        trace_state: &'a str,
-    }
-    list_to_json(links, |link| {
-        Ok(Link {
-            attributes: Attributes::decode(&link.attributes)?,
-            span_id: const_hex::encode(link.span_id),
-            trace_id: const_hex::encode(link.trace_id),
-            trace_state: link.trace_state,
-        })
+    list_to_json(links, |link, out| {
+        out.push_str(r#"{"attributes":"#);
+        Attributes::decode(&link.attributes)?.write_json(out);
+        out.push_str(r#","span_id":"#);
+        write_hex(link.span_id, out);
+        out.push_str(r#","trace_id":"#);
+        write_hex(link.trace_id, out);
+        out.push_str(r#","trace_state":"#);
+        write_text(link.trace_state, out);
+        out.push('}');
+        Ok(())
     })
 }
 
 fn exemplars_to_json<'a>(
     exemplars: &LazyRepeatedView<'a, ExemplarLazyView<'a>>,
 ) -> Result<String, DecodeError> {
-    #[derive(serde::Serialize)]
-    struct Exemplar<'a> {
-        filtered_attributes: Attributes<'a>,
-        span_id: String,
-        time_unix_nano: u64,
-        trace_id: String,
-        value: Option<Number>,
-    }
-    #[derive(serde::Serialize)]
-    #[serde(untagged)]
-    enum Number {
-        Int(i64),
-        Double(f64),
-    }
-    list_to_json(exemplars, |exemplar| {
-        Ok(Exemplar {
-            filtered_attributes: Attributes::decode(&exemplar.filtered_attributes)?,
-            span_id: const_hex::encode(exemplar.span_id),
-            time_unix_nano: exemplar.time_unix_nano,
-            trace_id: const_hex::encode(exemplar.trace_id),
-            value: exemplar.value.as_ref().map(|value| match value {
-                exemplar::Value::AsInt(i) => Number::Int(*i),
-                exemplar::Value::AsDouble(d) if d.is_finite() => Number::Double(*d),
-                exemplar::Value::AsDouble(_) => Number::Int(0),
-            }),
-        })
+    list_to_json(exemplars, |exemplar, out| {
+        out.push_str(r#"{"filtered_attributes":"#);
+        Attributes::decode(&exemplar.filtered_attributes)?.write_json(out);
+        out.push_str(r#","span_id":"#);
+        write_hex(exemplar.span_id, out);
+        out.push_str(r#","time_unix_nano":"#);
+        write_int(exemplar.time_unix_nano, out);
+        out.push_str(r#","trace_id":"#);
+        write_hex(exemplar.trace_id, out);
+        out.push_str(r#","value":"#);
+        match exemplar.value {
+            None => out.push_str("null"),
+            Some(exemplar::Value::AsInt(i)) => write_int(i, out),
+            Some(exemplar::Value::AsDouble(d)) if d.is_finite() => write_double(d, out),
+            Some(exemplar::Value::AsDouble(_)) => out.push('0'),
+        }
+        out.push('}');
+        Ok(())
     })
 }
 
 pub struct LogBuilders {
+    /// Reused for each row's attributes.
+    json: String,
     timestamp: TimestampMicrosecondBuilder,
     observed_timestamp: TimestampMicrosecondBuilder,
     trace_id: StringBuilder,
@@ -847,6 +838,7 @@ pub struct LogBuilders {
 impl LogBuilders {
     pub(crate) fn new() -> Self {
         Self {
+            json: String::new(),
             timestamp: timestamp_builder(),
             observed_timestamp: timestamp_builder(),
             trace_id: StringBuilder::new(),
@@ -893,12 +885,22 @@ impl LogBuilders {
         let trace_id = optional_hex_id::<16>("trace_id", log.trace_id)?;
         let span_id = optional_hex_id::<8>("span_id", log.span_id)?;
         let attributes = Attributes::decode(&log.attributes)?;
-        let body = match log.body.get()? {
-            Some(body) if body.value.is_some() => match Value::decode(&body)? {
-                Some(Value::Str(text)) => Cow::Borrowed(text),
-                body => Cow::Owned(serde_json::to_string(&body)?),
+        let body = match Value::scalar(&log.body) {
+            Some(body) => Some(Some(body)),
+            None => match log.body.get()? {
+                Some(body) if body.value.is_some() => Some(Value::decode(&body)?),
+                _ => None,
             },
-            _ => Cow::Borrowed(""),
+        };
+        let body = match body {
+            None => Cow::Borrowed(""),
+            Some(None) => Cow::Borrowed("null"),
+            Some(Some(Value::Str(text))) => Cow::Borrowed(text),
+            Some(Some(value)) => {
+                let mut json = String::new();
+                value.write_json(&mut json);
+                Cow::Owned(json)
+            }
         };
 
         self.timestamp.append_value(nanos_to_micros(timestamp));
@@ -927,7 +929,9 @@ impl LogBuilders {
         self.scope_version
             .append_option(origin.scope_version.as_deref());
         self.scope_attributes.append_value(&origin.scope_attributes);
-        self.log_attributes.append_value(attributes.to_json());
+        self.json.clear();
+        attributes.write_json(&mut self.json);
+        self.log_attributes.append_value(&self.json);
 
         Ok(())
     }

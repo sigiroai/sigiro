@@ -23,7 +23,7 @@ use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use crate::attributes::{Attributes, Value};
+use crate::attributes::Value;
 
 /// Values whose JSON encoding is at least this many bytes are stored apart.
 pub const LARGE_VALUE_BYTES: usize = 1024;
@@ -53,63 +53,14 @@ pub fn span_values_schema() -> Schema {
 fn large_json(value: &Value<'_>) -> Option<String> {
     /// The most bytes JSON needs for one byte of text, as in `\u001f`.
     const LONGEST_ESCAPE: usize = 6;
-    let json = match value {
-        Value::Str(s) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => json_text(s),
-        Value::Array(_) | Value::Map(_) | Value::Bytes(_) => serde_json::to_string(value).ok()?,
+    match value {
+        Value::Str(s) if s.len() * LONGEST_ESCAPE + 2 >= LARGE_VALUE_BYTES => {}
+        Value::Array(_) | Value::Map(_) | Value::Bytes(_) => {}
         _ => return None,
-    };
+    }
+    let mut json = String::new();
+    value.write_json(&mut json);
     (json.len() >= LARGE_VALUE_BYTES).then_some(json)
-}
-
-/// `text` as a JSON string, the same as `serde_json` writes it. Prompts are long and mostly plain,
-/// so this copies whole plain runs into a buffer sized for them.
-fn json_text(text: &str) -> String {
-    let mut json = String::with_capacity(text.len() + text.len() / 8 + 2);
-    json.push('"');
-    let mut rest = text;
-    loop {
-        let (plain, tail) = rest.split_at(plain_prefix(rest.as_bytes()));
-        json.push_str(plain);
-        let Some(&escaped) = tail.as_bytes().first() else {
-            break;
-        };
-        match escaped {
-            b'"' => json.push_str("\\\""),
-            b'\\' => json.push_str("\\\\"),
-            b'\n' => json.push_str("\\n"),
-            b'\r' => json.push_str("\\r"),
-            b'\t' => json.push_str("\\t"),
-            0x08 => json.push_str("\\b"),
-            0x0c => json.push_str("\\f"),
-            control => {
-                json.push_str("\\u00");
-                json.push_str(&const_hex::encode([control]));
-            }
-        }
-        rest = &tail[1..];
-    }
-    json.push('"');
-    json
-}
-
-/// How many bytes come before the first one JSON must escape: a control character, `"` or `\`.
-/// Tests eight bytes at a time; a byte's top bit ends up set in `found` when it must be escaped.
-fn plain_prefix(text: &[u8]) -> usize {
-    const ONES: u64 = u64::MAX / 0xff;
-    const TOPS: u64 = ONES << 7;
-    let below = |word: u64, limit: u8| word.wrapping_sub(ONES * u64::from(limit)) & !word;
-    let (words, tail) = text.as_chunks::<8>();
-    for (i, word) in words.iter().enumerate() {
-        let word = u64::from_le_bytes(*word);
-        let quote = below(word ^ (ONES * u64::from(b'"')), 1);
-        let backslash = below(word ^ (ONES * u64::from(b'\\')), 1);
-        let found = (below(word, 0x20) | quote | backslash) & TOPS;
-        if found != 0 {
-            return i * 8 + found.trailing_zeros() as usize / 8;
-        }
-    }
-    let plain = |b: &u8| *b >= 0x20 && *b != b'"' && *b != b'\\';
-    text.len() - tail.len() + tail.iter().take_while(|b| plain(b)).count()
 }
 
 /// Rows for `sigiro_span_values`, one per large value occurrence. The writer
@@ -122,15 +73,15 @@ pub(crate) struct SpanValueBuilders {
 }
 
 impl SpanValueBuilders {
-    /// Split span attributes into the inline JSON object and, when any value
-    /// is large, the `{"key": "<hash>"}` refs object.
+    /// Move large values out of a span's attributes. Returns the `{"key": "<hash>"}` refs object
+    /// when there were any.
     pub(crate) fn split(
         &mut self,
-        mut attrs: Vec<(&str, Value<'_>)>,
+        attributes: &mut Vec<(&str, Value<'_>)>,
         timestamp_us: i64,
-    ) -> Result<(String, Option<String>), serde_json::Error> {
+    ) -> Result<Option<String>, serde_json::Error> {
         let mut refs = Map::new();
-        attrs.retain(|(key, value)| {
+        attributes.retain(|(key, value)| {
             let Some(json) = large_json(value) else {
                 return true;
             };
@@ -141,12 +92,10 @@ impl SpanValueBuilders {
             refs.insert((*key).to_owned(), JsonValue::String(hash));
             false
         });
-        let refs = if refs.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&refs)?)
-        };
-        Ok((Attributes::new(attrs).to_json(), refs))
+        if refs.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&refs).map(Some)
     }
 
     pub(crate) fn finish(mut self) -> Result<RecordBatch, ArrowError> {
@@ -181,6 +130,16 @@ pub fn merge_span_values<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attributes::Attributes;
+
+    fn split(
+        builders: &mut SpanValueBuilders,
+        mut attributes: Vec<(&str, Value<'_>)>,
+        timestamp_us: i64,
+    ) -> (String, Option<String>) {
+        let refs = builders.split(&mut attributes, timestamp_us).unwrap();
+        (Attributes::new(attributes).to_json(), refs)
+    }
 
     fn kv<'a>(key: &'a str, value: &'a str) -> (&'a str, Value<'a>) {
         (key, Value::Str(value))
@@ -201,7 +160,7 @@ mod tests {
         let big = "x".repeat(LARGE_VALUE_BYTES);
         let attrs = [kv("small", "a"), kv("input.value", &big), kv("copy", &big)];
         let mut builders = SpanValueBuilders::default();
-        let (inline, refs) = builders.split(attrs.into(), 5).unwrap();
+        let (inline, refs) = split(&mut builders, attrs.into(), 5);
         assert_eq!(inline, r#"{"small":"a"}"#);
         let refs = refs.unwrap();
         let values = builders.finish().unwrap();
@@ -221,22 +180,6 @@ mod tests {
         assert_eq!(merged.unwrap(), serde_json::to_string(&expected).unwrap());
     }
 
-    /// Every byte value a string can hold, at every offset within a word and after every other
-    /// kind of byte.
-    #[test]
-    fn json_text_matches_serde_json() {
-        let chars = (0u8..0x80).map(char::from).chain(['é', '日', '😀']);
-        for c in chars {
-            for before in ["", "\"", "\\", "\u{1f}", " ", "é", "\u{7f}"] {
-                for offset in 0..17 {
-                    let text = format!("{}{before}{c}plain{c}", "x".repeat(offset));
-                    assert_eq!(json_text(&text), serde_json::to_string(&text).unwrap());
-                }
-            }
-        }
-        assert_eq!(json_text(""), r#""""#);
-    }
-
     /// A value moves out by the length of its JSON, not of its text.
     #[test]
     fn a_value_is_large_by_its_encoded_length() {
@@ -248,7 +191,7 @@ mod tests {
             (quotes(LARGE_VALUE_BYTES / 2 - 1), true),
         ] {
             let mut builders = SpanValueBuilders::default();
-            let (_, refs) = builders.split(vec![kv("k", &text)], 0).unwrap();
+            let (_, refs) = split(&mut builders, vec![kv("k", &text)], 0);
             assert_eq!(refs.is_some(), large, "{} bytes", text.len());
         }
     }
@@ -256,7 +199,7 @@ mod tests {
     #[test]
     fn split_without_large_values_has_no_refs_or_rows() {
         let mut builders = SpanValueBuilders::default();
-        let (inline, refs) = builders.split(vec![kv("k", "v")], 0).unwrap();
+        let (inline, refs) = split(&mut builders, vec![kv("k", "v")], 0);
         assert_eq!((inline.as_str(), refs), (r#"{"k":"v"}"#, None));
         assert_eq!(builders.finish().unwrap().num_rows(), 0);
     }

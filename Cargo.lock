@@ -4602,6 +4602,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "const-hex",
+ "itoa",
  "nutype",
  "parquet",
  "serde",
@@ -4612,6 +4613,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "zmij",
 ]
 
 [[package]]
