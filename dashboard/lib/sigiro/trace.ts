@@ -1,4 +1,11 @@
-import { num, query, sqlString, tsMicros, type Row } from "@/lib/sigiro/query";
+import {
+  num,
+  query,
+  returnedRows,
+  sqlString,
+  tsMicros,
+  type Row,
+} from "@/lib/sigiro/query";
 
 export type Span = {
   id: string;
@@ -58,7 +65,8 @@ const DAY_US = 86_400_000_000;
 /**
  * Put attribute values of 1 KiB or more, stored once per day in
  * `sigiro_span_values`, back into each row's `span_attributes`. Rows need
- * `start_us`, `span_attributes` and `span_attribute_refs`.
+ * `start_us`, `span_attributes` and `span_attribute_refs`. A value the server
+ * cut off is replaced by a note saying so.
  */
 export async function restoreSpanValues(
   rows: Row[],
@@ -78,10 +86,11 @@ export async function restoreSpanValues(
   }
   if (hashes.size === 0) return rows;
   const values = new Map<string, unknown>();
-  for (const row of await query(
+  const stored = await query(
     `SELECT hash, any_value(value) AS value FROM sigiro_span_values WHERE timestamp IN (${[...days].map(tsMicros).join(", ")}) AND hash IN (${[...hashes].map(sqlString).join(", ")}) GROUP BY hash`,
     signal
-  ))
+  );
+  for (const row of returnedRows(stored))
     values.set(String(row.hash), JSON.parse(String(row.value)));
   return rows.map((row) => {
     const refs = Object.entries(refsOf(row));
@@ -92,6 +101,8 @@ export async function restoreSpanValues(
     >;
     for (const [key, hash] of refs)
       if (values.has(hash)) attributes[key] = values.get(hash);
+      else if (stored.truncated)
+        attributes[key] = "[not loaded: over the server's row limit]";
     return { ...row, span_attributes: JSON.stringify(attributes) };
   });
 }

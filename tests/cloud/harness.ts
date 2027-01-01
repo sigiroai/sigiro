@@ -473,22 +473,32 @@ export function metricsBody(service: string): string {
   });
 }
 
-export function otlpProfileBody(service: string): Uint8Array {
-  const strings = ["", "cpu", "nanoseconds", "main", "work"];
+/** One CPU profile: a sample in `main` and one in each leaf it calls. */
+export function otlpProfileBody(
+  service: string,
+  leaves: string[] = ["work"]
+): Uint8Array {
+  const strings = ["", "cpu", "nanoseconds", "main", ...leaves];
   const fn = (name: number) => message([varintField(1, BigInt(name))]);
   const location = (fnIndex: number) =>
     message([messageField(3, message([varintField(1, BigInt(fnIndex))]))]);
   const stack = (indices: number[]) =>
     message(indices.map((index) => varintField(1, BigInt(index))));
   const dictionary = message([
-    ...[message([]), location(1), location(2)].map((entry) =>
-      messageField(2, entry)
+    ...[
+      message([]),
+      location(1),
+      ...leaves.map((_, leaf) => location(leaf + 2)),
+    ].map((entry) => messageField(2, entry)),
+    ...[fn(0), fn(3), ...leaves.map((_, leaf) => fn(leaf + 4))].map((entry) =>
+      messageField(3, entry)
     ),
-    ...[fn(0), fn(3), fn(4)].map((entry) => messageField(3, entry)),
     ...strings.map((value) => stringField(5, value)),
-    ...[stack([]), stack([2, 1]), stack([1])].map((entry) =>
-      messageField(7, entry)
-    ),
+    ...[
+      stack([]),
+      ...leaves.map((_, leaf) => stack([leaf + 2, 1])),
+      stack([1]),
+    ].map((entry) => messageField(7, entry)),
   ]);
 
   const sample = (stackIndex: number, value: number) =>
@@ -498,8 +508,8 @@ export function otlpProfileBody(service: string): Uint8Array {
     ]);
   const profile = message([
     messageField(1, message([varintField(1, 1n), varintField(2, 2n)])),
-    messageField(2, sample(1, 10)),
-    messageField(2, sample(2, 5)),
+    ...leaves.map((_, leaf) => messageField(2, sample(leaf + 1, 10))),
+    messageField(2, sample(leaves.length + 1, 5)),
     fixed64Field(3, 1_700_000_000_000_000_000n),
   ]);
   const resource = message([

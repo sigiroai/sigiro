@@ -12,6 +12,9 @@ import {
   bucketFor,
   num,
   query,
+  queryAll,
+  type QueryResult,
+  returnedRows,
   type Row,
   sqlString,
   ts,
@@ -49,13 +52,21 @@ export type SqlSource<TRow> = {
   window: () => { from: Date; to: Date };
 };
 
+/** What a list response says about itself beyond its rows. */
+export type SourceMetadata = {
+  /** The server cut off the facet or timeline query, so they undercount. */
+  truncated: boolean;
+};
+
+const NO_ROWS: QueryResult = { truncated: false, rows: [] };
+
 const inList = (sql: string, values: unknown[]) =>
   `${sql} IN (${values.map((value) => (typeof value === "number" ? String(value) : sqlString(String(value)))).join(", ")})`;
 
 export function sqlTransport<TRow extends { timestamp: Date }>(
   source: SqlSource<TRow>,
   parsers: Record<string, ParserBuilder<unknown>>
-): Transport<TRow[], unknown> {
+): Transport<TRow[], SourceMetadata> {
   const load = createLoader(parsers);
 
   const handle = async (url: string, signal?: AbortSignal) => {
@@ -115,36 +126,43 @@ export function sqlTransport<TRow extends { timestamp: Date }>(
     const bucket = bucketFor(from, to);
     const sliderEntries = Object.entries(source.sliders ?? {});
 
-    const [rows, facetRows, chartRows, totalRows, sliderRows] =
+    const [pageResult, facetResult, chartResult, totalRows, sliderRows] =
       await Promise.all([
         query(page, signal),
         skipMeta
-          ? Promise.resolve([])
+          ? NO_ROWS
           : query(
               `SELECT ${facetSql.map((sql, index) => `${sql} AS f${index}`).join(", ")}, count(*) AS n ${where(filters)} GROUP BY ALL`,
               signal
             ),
         skipMeta
-          ? Promise.resolve([])
+          ? NO_ROWS
           : query(
               `SELECT epoch_ms(time_bucket(INTERVAL '${bucket.sql}', timestamp)) AS t, ${source.series.sql} AS s, count(*) AS n ${where(filters)} GROUP BY ALL ORDER BY 1`,
               signal
             ),
         skipMeta
           ? Promise.resolve([])
-          : query(
+          : queryAll(
               `SELECT count(*) AS n ${where([`timestamp >= ${ts(from)}`, `timestamp < ${ts(to)}`, ...(source.base ? [source.base] : [])])}`,
               signal
             ),
         skipMeta || sliderEntries.length === 0
           ? Promise.resolve([])
-          : query(
+          : queryAll(
               `SELECT ${sliderEntries.map(([, sql], index) => `min(${sql}) AS lo${index}, max(${sql}) AS hi${index}`).join(", ")} ${where(unslid)}`,
               signal
             ),
       ]);
 
-    const filterRowCount = facetRows.reduce((sum, row) => sum + num(row.n), 0);
+    const rows = returnedRows(pageResult);
+    const facetRows = returnedRows(facetResult);
+    const filterRowCount = facetResult.truncated
+      ? num(
+          (await queryAll(`SELECT count(*) AS n ${where(filters)}`, signal))[0]
+            ?.n
+        )
+      : facetRows.reduce((sum, row) => sum + num(row.n), 0);
     const facets: Record<string, FacetMetadataSchema> = {};
     facetKeys.forEach((key, index) => {
       const counts = new Map<string, number>();
@@ -181,7 +199,7 @@ export function sqlTransport<TRow extends { timestamp: Date }>(
         t,
         Object.fromEntries(source.series.values.map((value) => [value, 0]))
       );
-    for (const row of chartRows) {
+    for (const row of returnedRows(chartResult)) {
       const point = buckets.get(num(row.t));
       if (point) point[String(row.s)] = num(row.n);
     }
@@ -196,16 +214,20 @@ export function sqlTransport<TRow extends { timestamp: Date }>(
         micros: num(row.timestamp),
         key: String(row.sigiro_cursor_key ?? ""),
       });
-    const response: InfiniteQueryResponse<TRow[]> = {
+    const response: InfiniteQueryResponse<TRow[], SourceMetadata> = {
       data,
       meta: {
         totalRowCount: num(totalRows[0]?.n),
         filterRowCount,
         chartData,
         facets,
+        metadata: { truncated: facetResult.truncated || chartResult.truncated },
       },
       prevCursor: rows.length > 0 ? keyset(rows[0]) : null,
-      nextCursor: rows.length >= size ? keyset(rows[rows.length - 1]) : null,
+      nextCursor:
+        pageResult.truncated || rows.length >= size
+          ? keyset(rows[rows.length - 1])
+          : null,
     };
     return Response.json(SuperJSON.stringify(response));
   };

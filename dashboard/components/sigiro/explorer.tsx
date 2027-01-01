@@ -13,6 +13,7 @@ import { canLoadMore } from "@/components/data-table/utils";
 import { EvilBarChart } from "@/components/evilcharts/charts/recharts-bar-chart";
 import type { ChartConfig } from "@/components/evilcharts/ui/recharts-chart";
 import { RequestState } from "@/components/observability/request-state";
+import { TruncatedNotice } from "@/components/sigiro/truncated-notice";
 import { Button } from "@/components/ui/button";
 import {
   applyFacets,
@@ -31,6 +32,7 @@ import {
 } from "@/lib/sigiro/explorer-state";
 import {
   keysetPagination,
+  type SourceMetadata,
   type SqlSource,
   sqlTransport,
 } from "@/lib/sigiro/table-source";
@@ -120,7 +122,7 @@ export function createExplorer<TRow extends { timestamp: Date }>(
     const { from, to, windowKey } = useControls();
     return React.useMemo(
       () =>
-        createDataTableQueryOptions<TRow[], unknown>({
+        createDataTableQueryOptions<TRow[], SourceMetadata>({
           queryKeyPrefix: `${explorer.id}-${windowKey}`,
           apiEndpoint: `/${explorer.id}`,
           searchParamsSerializer: searchParamsSerializer as (
@@ -238,6 +240,13 @@ export function createExplorer<TRow extends { timestamp: Date }>(
             {view.refreshError.message} Showing previously loaded results until
             retry succeeds.
           </RequestState>
+        )}
+        {meta?.metadata?.truncated && (
+          <TruncatedNotice>
+            The server cut off the results behind the timeline and the filter
+            counts at its row limit, so both are incomplete. The {explorer.id}{" "}
+            below are not affected. Narrow the time range or filters.
+          </TruncatedNotice>
         )}
         <DataTableInfinite
           compact

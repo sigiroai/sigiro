@@ -7,7 +7,14 @@ import { TraceWorkspace } from "@/components/sigiro/trace-workspace";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatValue } from "@/lib/sigiro/profiles";
-import { num, query, sqlString, type Row } from "@/lib/sigiro/query";
+import {
+  num,
+  query,
+  queryAll,
+  returnedRows,
+  sqlString,
+  type Row,
+} from "@/lib/sigiro/query";
 import { restoreSpanValues } from "@/lib/sigiro/trace";
 
 export function TraceView({ traceId }: { traceId: string }) {
@@ -16,14 +23,17 @@ export function TraceView({ traceId }: { traceId: string }) {
     queryKey: ["trace", traceId],
     enabled: valid,
     retry: false,
-    queryFn: async ({ signal }) =>
-      restoreSpanValues(
-        await query(
-          `SELECT epoch_us(timestamp) AS start_us, duration, service_name, span_name, span_id, parent_span_id, status_code, status_message, span_attributes, span_attribute_refs, resource_attributes, events_json, links_json FROM sigiro_spans WHERE trace_id = ${sqlString(traceId.toLowerCase())} QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY timestamp) = 1 ORDER BY timestamp, span_id LIMIT 2001`,
-          signal
-        ),
+    queryFn: async ({ signal }) => {
+      const result = await query(
+        `SELECT epoch_us(timestamp) AS start_us, duration, service_name, span_name, span_id, parent_span_id, status_code, status_message, span_attributes, span_attribute_refs, resource_attributes, events_json, links_json FROM sigiro_spans WHERE trace_id = ${sqlString(traceId.toLowerCase())} QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY timestamp) = 1 ORDER BY timestamp, span_id LIMIT 2001`,
         signal
-      ),
+      );
+      const rows = returnedRows(result);
+      return {
+        spans: await restoreSpanValues(rows.slice(0, 2000), signal),
+        truncated: result.truncated || rows.length > 2000,
+      };
+    },
   });
 
   if (!valid)
@@ -51,21 +61,21 @@ export function TraceView({ traceId }: { traceId: string }) {
         <Skeleton className="h-40 w-full" />
       </div>
     );
-  if (data.length === 0)
+  const { spans, truncated } = data;
+  if (spans.length === 0)
     return (
       <p className="text-muted-foreground text-sm">
         No spans stored for this trace.
       </p>
     );
 
-  const spans = data.slice(0, 2000);
   return (
     <div className="grid min-h-0 gap-4">
       <TraceWorkspace
         key={traceId}
         rows={spans}
         traceId={traceId.toLowerCase()}
-        truncated={data.length > 2000}
+        truncated={truncated}
       />
       <TraceProfiles traceId={traceId.toLowerCase()} spans={spans} />
     </div>
@@ -81,7 +91,7 @@ function TraceProfiles({ traceId, spans }: { traceId: string; spans: Row[] }) {
     queryKey: ["trace-profiles", traceId],
     retry: false,
     queryFn: ({ signal }) =>
-      query(
+      queryAll(
         `SELECT span_id, any_value(service_name) AS service, sum(value) AS v, min(epoch_ms(timestamp)) AS t0, max(epoch_ms(timestamp)) AS t1 FROM sigiro_profiles WHERE trace_id = ${sqlString(traceId)} AND profile_type = 'cpu' GROUP BY span_id ORDER BY v DESC`,
         signal
       ),
