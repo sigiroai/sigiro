@@ -1,0 +1,136 @@
+name: build
+
+# Builds, checks and smoke-tests one system. ci.yml calls it for a system with a
+# check whose result is not cached, and for all of them when it releases.
+on:
+  workflow_call:
+    inputs:
+      system: { type: string, required: true }
+      runner: { type: string, required: true }
+      target: { type: string, required: true }
+    secrets:
+      CACHIX_AUTH_TOKEN: { required: false }
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 150
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: install nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          # DuckDB comes prebuilt from duckdb-static's cache (flake.nix).
+          extra_nix_config: |
+            extra-substituters = https://akshat-sigiro-builds.cachix.org https://github.com/akshatagarwl/duckdb-static/releases/download/nix-cache
+            extra-trusted-public-keys = akshat-sigiro-builds.cachix.org-1:YjaKP3P+EoMjSjDAN1yI5U5dbZr5l9yNI5qeFphJvA8= duckdb-static.github.akshatagarwl-1:1yQ0flJ3vpCoIicGqSTO8gHezxiCOj2M0VLyJXXqQVQ=
+            max-jobs = 2
+            cores = 3
+      # Without a token (forks) this only reads the cache.
+      - name: binary cache
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: akshat-sigiro-builds
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          installCommand: nix profile add .#cache-client
+          # extra_nix_config already lists this cache. `cachix use` would write a
+          # user-level `substituters =` that drops the duckdb-static cache.
+          skipAddingSubstituter: true
+
+      - name: native system
+        env:
+          EXPECTED_SYSTEM: ${{ inputs.system }}
+        run: |
+          set -euo pipefail
+          uname -sm
+          test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "$EXPECTED_SYSTEM"
+          df -h
+
+      # Nix downloads duckdb-static's release cache anonymously, which GitHub
+      # often refuses (403) on the shared macOS runners; this downloads it
+      # with the job's token first (scripts/fetch-duckdb.sh).
+      - name: prebuilt duckdb
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-duckdb.sh
+
+      # `sigiro --version` names the commit (flake.nix passes it in).
+      - name: build
+        run: nix build .#sigiro -L
+      # Includes the JavaScript/TypeScript formatting, lint and typecheck
+      # (nix/javascript-check.nix), offline from the pnpm lockfiles.
+      - name: tests, lint, formatting and portability
+        run: nix flake check --keep-going -L
+
+      - name: smoke test
+        run: |
+          set -euo pipefail
+          ./result/bin/sigiro --version
+          ./result/bin/sigiro --help
+          ./result/bin/sigiro openapi > "$RUNNER_TEMP/openapi.json"
+          nix run nixpkgs#jq --inputs-from . -- -e '(.paths | length > 0) and (.openapi | length > 0)' "$RUNNER_TEMP/openapi.json" > /dev/null
+          scripts/smoke-quack.sh ./result/bin/sigiro
+
+      - name: development linkers
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/linker-smoke.sh" <<'SCRIPT'
+          set -euo pipefail
+          printf 'fn main() { println!("linker smoke passed"); }\n' > "$RUNNER_TEMP/main.rs"
+          linker_var="CARGO_TARGET_$(printf '%s' "$CARGO_BUILD_TARGET" | tr '[:lower:]-' '[:upper:]_')_LINKER"
+          "${!linker_var}" -Wl,--version
+          rustc --edition 2024 --target "$CARGO_BUILD_TARGET" -C relocation-model=static -C "linker=${!linker_var}" "$RUNNER_TEMP/main.rs" -o "$RUNNER_TEMP/linker-smoke"
+          "$RUNNER_TEMP/linker-smoke"
+          SCRIPT
+          for linker in default mold wild; do
+            nix develop ".#$linker" --command bash "$RUNNER_TEMP/linker-smoke.sh"
+          done
+
+      # This system's image starts and reports ready on its own architecture.
+      # `nix flake check` already checked its config and contents.
+      - name: image health
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          nix run .#image.copyToDockerDaemon
+          image="$(nix eval --raw .#image.imageRefUnsafe)"
+          docker run -d --name sigiro "$image"
+          status=starting
+          for _ in $(seq 90); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' sigiro)"
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          docker logs sigiro
+          [ "$status" = healthy ] || { echo "::error::image did not become healthy ($status)"; exit 1; }
+          docker inspect -f '{{.Os}}/{{.Architecture}}' "$image"
+
+      # Named for the release it may become. -C so the archive holds a bare
+      # `sigiro`, which the installer looks for. COPYFILE_DISABLE keeps macOS
+      # tar from adding AppleDouble entries.
+      - name: package
+        id: package
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          name="sigiro-${version}-${TARGET}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$name" -C result/bin sigiro
+          [ "$(tar -tzf "$name")" = sigiro ] || { echo "::error::$name must hold exactly one file, sigiro"; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: upload archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.name }}
+          if-no-files-found: error
+          retention-days: 7
+

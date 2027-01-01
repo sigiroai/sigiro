@@ -30,40 +30,64 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    name: ${{ matrix.system }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+  # Look for each check's result before building anything (scripts/ci-missing.sh).
+  # One runner per system, because an evaluation keeps two cores busy. It needs
+  # no runner of that system, which for macOS can take a quarter of an hour.
+  verify:
     strategy:
       fail-fast: false
       matrix:
-        # nixpkgs no longer supports x86_64-darwin, so Intel Macs are not a
-        # target. The Linux binaries are static (musl); the macOS one links only
-        # system libraries.
-        include:
-          - system: x86_64-linux
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - system: aarch64-linux
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - system: aarch64-darwin
-            runner: macos-15
-            target: aarch64-apple-darwin
-    env:
-      MAIN: ${{ matrix.system == 'x86_64-linux' }}
+        system: [x86_64-linux, aarch64-linux, aarch64-darwin]
+    name: verify ${{ matrix.system }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Each leg sets only its own.
+    outputs:
+      x86_64-linux: ${{ steps.missing.outputs.x86_64-linux }}
+      aarch64-linux: ${{ steps.missing.outputs.aarch64-linux }}
+      aarch64-darwin: ${{ steps.missing.outputs.aarch64-darwin }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: flake inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nix
+          key: flake-inputs-${{ matrix.system }}-${{ hashFiles('flake.lock') }}
+      - name: missing results
+        id: missing
+        env:
+          SYSTEM: ${{ matrix.system }}
+          # Room to evaluate in without collecting garbage.
+          GC_INITIAL_HEAP_SIZE: 3G
+        run: |
+          set -euo pipefail
+          missing="$(scripts/ci-missing.sh "$SYSTEM")"
+          # A release needs every archive, built here or not.
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] || { [ "$GITHUB_REF" = refs/heads/main ] \
+            && [ -z "$(git ls-remote --tags origin "refs/tags/v$version")" ]; }; then
+            missing="$missing release"
+          fi
+          echo "${missing:-every result is cached}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "$SYSTEM=${missing:+build}" >> "$GITHUB_OUTPUT"
+
+  repository:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history for the secret scan and changeset check.
-          fetch-depth: ${{ matrix.system == 'x86_64-linux' && '0' || '1' }}
-
+          fetch-depth: 0
       # Warns, never fails, when a pull request changes what ships in the
       # binary without adding a .changeset/*.md file. Changes that need no
       # changelog line can add one with `pnpm run changeset --empty`.
       - name: changeset
-        if: env.MAIN == 'true' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/')
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -79,29 +103,10 @@ jobs:
 
       - name: install nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-        with:
-          # DuckDB comes prebuilt from duckdb-static's cache (flake.nix).
-          extra_nix_config: |
-            extra-substituters = https://akshat-sigiro-builds.cachix.org https://github.com/akshatagarwl/duckdb-static/releases/download/nix-cache
-            extra-trusted-public-keys = akshat-sigiro-builds.cachix.org-1:YjaKP3P+EoMjSjDAN1yI5U5dbZr5l9yNI5qeFphJvA8= duckdb-static.github.akshatagarwl-1:1yQ0flJ3vpCoIicGqSTO8gHezxiCOj2M0VLyJXXqQVQ=
-            max-jobs = 2
-            cores = 3
-      # Without a token (forks) this only reads the cache.
-      - name: binary cache
-        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
-        with:
-          name: akshat-sigiro-builds
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          installCommand: nix profile add .#cache-client
-          # extra_nix_config already lists this cache. `cachix use` would write a
-          # user-level `substituters =` that drops the duckdb-static cache.
-          skipAddingSubstituter: true
-
       # gitleaks from the flake's locked nixpkgs, the same build the
       # pre-commit hook runs (gitleaks-action needs a license key for
       # organization accounts).
       - name: secret scan
-        if: env.MAIN == 'true'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -116,104 +121,44 @@ jobs:
           gitleaks git --config .gitleaks.toml --redact --no-banner \
             --log-opts="$range" .
 
-      - name: native system
-        env:
-          EXPECTED_SYSTEM: ${{ matrix.system }}
-        run: |
-          set -euo pipefail
-          uname -sm
-          test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "$EXPECTED_SYSTEM"
-          df -h
-
-      # Nix downloads duckdb-static's release cache anonymously, which GitHub
-      # often refuses (403) on the shared macOS runners; this downloads it
-      # with the job's token first (scripts/fetch-duckdb.sh).
-      - name: prebuilt duckdb
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/fetch-duckdb.sh
-
-      # `sigiro --version` names the commit (flake.nix passes it in).
-      - name: build
-        run: nix build .#sigiro -L
-      # Includes the JavaScript/TypeScript formatting, lint and typecheck
-      # (nix/javascript-check.nix), offline from the pnpm lockfiles.
-      - name: tests, lint, formatting and portability
-        run: nix flake check --keep-going -L
-
-      - name: smoke test
-        run: |
-          set -euo pipefail
-          ./result/bin/sigiro --version
-          ./result/bin/sigiro --help
-          ./result/bin/sigiro openapi > "$RUNNER_TEMP/openapi.json"
-          nix run nixpkgs#jq --inputs-from . -- -e '(.paths | length > 0) and (.openapi | length > 0)' "$RUNNER_TEMP/openapi.json" > /dev/null
-          scripts/smoke-quack.sh ./result/bin/sigiro
-
-      - name: development linkers
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/linker-smoke.sh" <<'SCRIPT'
-          set -euo pipefail
-          printf 'fn main() { println!("linker smoke passed"); }\n' > "$RUNNER_TEMP/main.rs"
-          linker_var="CARGO_TARGET_$(printf '%s' "$CARGO_BUILD_TARGET" | tr '[:lower:]-' '[:upper:]_')_LINKER"
-          "${!linker_var}" -Wl,--version
-          rustc --edition 2024 --target "$CARGO_BUILD_TARGET" -C relocation-model=static -C "linker=${!linker_var}" "$RUNNER_TEMP/main.rs" -o "$RUNNER_TEMP/linker-smoke"
-          "$RUNNER_TEMP/linker-smoke"
-          SCRIPT
-          for linker in default mold wild; do
-            nix develop ".#$linker" --command bash "$RUNNER_TEMP/linker-smoke.sh"
-          done
-
-      # This system's image starts and reports ready on its own architecture.
-      # `nix flake check` already checked its config and contents.
-      - name: image health
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          nix run .#image.copyToDockerDaemon
-          image="$(nix eval --raw .#image.imageRefUnsafe)"
-          docker run -d --name sigiro "$image"
-          status=starting
-          for _ in $(seq 90); do
-            status="$(docker inspect -f '{{.State.Health.Status}}' sigiro)"
-            [ "$status" = healthy ] && break
-            sleep 2
-          done
-          docker logs sigiro
-          [ "$status" = healthy ] || { echo "::error::image did not become healthy ($status)"; exit 1; }
-          docker inspect -f '{{.Os}}/{{.Architecture}}' "$image"
-
-      # Named for the release it may become. -C so the archive holds a bare
-      # `sigiro`, which the installer looks for. COPYFILE_DISABLE keeps macOS
-      # tar from adding AppleDouble entries.
-      - name: package
-        id: package
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
-          name="sigiro-${version}-${TARGET}.tar.gz"
-          COPYFILE_DISABLE=1 tar -czf "$name" -C result/bin sigiro
-          [ "$(tar -tzf "$name")" = sigiro ] || { echo "::error::$name must hold exactly one file, sigiro"; exit 1; }
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-      - name: upload archive
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ steps.package.outputs.name }}
-          path: ${{ steps.package.outputs.name }}
-          if-no-files-found: error
-          retention-days: 7
+  build-x86_64-linux:
+    needs: verify
+    if: needs.verify.outputs.x86_64-linux != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      system: x86_64-linux
+      runner: ubuntu-24.04
+      target: x86_64-unknown-linux-musl
+    secrets: inherit
+  build-aarch64-linux:
+    needs: verify
+    if: needs.verify.outputs.aarch64-linux != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      system: aarch64-linux
+      runner: ubuntu-24.04-arm
+      target: aarch64-unknown-linux-musl
+    secrets: inherit
+  build-aarch64-darwin:
+    needs: verify
+    if: needs.verify.outputs.aarch64-darwin != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      system: aarch64-darwin
+      runner: macos-15
+      target: aarch64-apple-darwin
+    secrets: inherit
 
   # Publishing only copies what `build` cached: no rebuild, no QEMU, no Docker
   # build. GITHUB_TOKEN can write the package because it is linked to this
   # repository. GitHub Releases are the source of truth for a version;
   # sigiro-infra's nightly driver copies each new one to sigiro.com/dl.
   release:
-    needs: build
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.ref_type == 'tag'
+    needs: [verify, repository, build-x86_64-linux, build-aarch64-linux, build-aarch64-darwin]
+    # A build that was not needed is skipped, which is as good as one that passed.
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.ref_type == 'tag')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -286,7 +231,7 @@ jobs:
 
       # Substitute-only: the binaries `build` cached, never a rebuild here.
       - name: fetch image binaries
-        run: nix build -L --max-jobs 0 .#packages.x86_64-linux.sigiro .#packages.aarch64-linux.sigiro
+        run: nix build -L --max-jobs 0 .#packages.x86_64-linux.sigiro-unstamped .#packages.aarch64-linux.sigiro-unstamped
       - name: publish image
         env:
           GH_TOKEN: ${{ github.token }}

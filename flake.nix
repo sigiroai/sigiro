@@ -277,12 +277,6 @@
               # What CI builds and keeps. The commit is added to it afterwards.
               sigiro = unstamped;
               inherit pre-commit;
-              ast-grep = pkgs.callPackage ./nix/ast-grep-check.nix { };
-              javascript = pkgs.callPackage ./nix/javascript-check.nix {
-                inherit version;
-                dashboardDeps = dashboard.pnpmDeps;
-                wwwDeps = docs.pnpmDeps;
-              };
               portable = rust.portable unstamped;
             }
             // lib.optionalAttrs (kani != null) {
@@ -312,6 +306,13 @@
                     node ${./nix/ducklings-workers-smoke.mjs} ${ducklings-workers} ${ducklings-workers.gatekeeperVersion}
                     touch "$out"
                   '';
+              # Text and JavaScript, read by the same tools everywhere.
+              ast-grep = pkgs.callPackage ./nix/ast-grep-check.nix { };
+              javascript = pkgs.callPackage ./nix/javascript-check.nix {
+                inherit version;
+                dashboardDeps = dashboard.pnpmDeps;
+                wwwDeps = docs.pnpmDeps;
+              };
               nixos-module = pkgs.callPackage ./nix/nixos-test.nix {
                 module = self.nixosModules.default;
                 package = unstamped;
