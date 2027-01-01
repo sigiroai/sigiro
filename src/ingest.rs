@@ -360,6 +360,14 @@ fn detect_format(headers: &axum::http::HeaderMap) -> InputFormat {
         })
 }
 
+/// The identity of an OTLP/HTTP request, by which a retry is recognised.
+fn request_key(signal: &str, body: &[u8], format: InputFormat) -> RequestKey {
+    match format {
+        InputFormat::Protobuf => RequestKey::of(signal, body),
+        InputFormat::Json => RequestKey::of_json(signal, body),
+    }
+}
+
 /// Run a CPU-bound transform on the Tokio blocking pool.
 /// Payload errors retain their status; only blocking-task failure is internal.
 async fn spawn_transform<T>(
@@ -777,7 +785,7 @@ async fn ingest_traces(
     body: Bytes,
 ) -> StatusCode {
     let fmt = detect_format(headers);
-    let request_key = RequestKey::of("traces", &body);
+    let request_key = request_key("traces", &body, fmt);
     let SplitTraces {
         spans: batch,
         values,
@@ -814,7 +822,7 @@ pub(crate) async fn ingest_trace_json(
     project_id: &str,
     body: Bytes,
 ) -> anyhow::Result<usize> {
-    let request_key = RequestKey::of("traces", &body);
+    let request_key = request_key("traces", &body, InputFormat::Json);
     let SplitTraces {
         spans: batch,
         values,
@@ -919,7 +927,7 @@ async fn ingest_logs(
     body: Bytes,
 ) -> StatusCode {
     let fmt = detect_format(headers);
-    let request_key = RequestKey::of("logs", &body);
+    let request_key = request_key("logs", &body, fmt);
     let (batch, rejected) = match transform_logs(state.router.workloads(), body, fmt).await {
         Ok(b) => b,
         Err(e) => {
@@ -949,7 +957,7 @@ async fn otlp_http_metrics(
         Ok(id) => id,
         Err(failure) => return failure.otlp_response(fmt),
     };
-    let request_key = RequestKey::of("metrics", &body);
+    let request_key = request_key("metrics", &body, fmt);
     let batches = match transform_metrics(state.router.workloads(), body, fmt).await {
         Ok(b) => b,
         Err(e) => {
@@ -1165,6 +1173,94 @@ mod router_error_status_tests {
             let response = retry_after_on_unavailable(status.into_response()).await;
             assert!(response.headers().get(RETRY_AFTER).is_none(), "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retried_request_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// Each signal's table and a request that repeats one record. `name` and
+    /// `nanos` tell requests apart.
+    fn requests(name: &str, nanos: u32) -> [(&'static str, &'static str, serde_json::Value); 3] {
+        let time = format!("1764000000{nanos:09}");
+        let span = serde_json::json!({
+            "traceId": "0af7651916cd43dd8448eb211c80319c", "spanId": "b7ad6b7169203331",
+            "name": name, "startTimeUnixNano": time, "endTimeUnixNano": time,
+        });
+        let log = serde_json::json!({"timeUnixNano": time, "body": {"stringValue": name}});
+        let point = serde_json::json!({"timeUnixNano": time, "asDouble": 1.5});
+        [
+            (
+                "/v1/traces",
+                "sigiro_spans",
+                serde_json::json!({"resourceSpans": [{"scopeSpans": [{"spans": [span, span]}]}]}),
+            ),
+            (
+                "/v1/logs",
+                "sigiro_logs",
+                serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [log, log]}]}]}),
+            ),
+            (
+                "/v1/metrics",
+                "sigiro_metrics_gauge",
+                serde_json::json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+                    {"name": name, "gauge": {"dataPoints": [point, point]}}
+                ]}]}]}),
+            ),
+        ]
+    }
+
+    /// #288: an exporter that serialises its batch again for a retry may lay
+    /// the JSON out differently. The request is still stored once, with every
+    /// record it repeats, and a request that differs in any content is stored,
+    /// even where the stored rows look the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retry_with_other_json_whitespace_is_stored_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let storage = crate::storage::StorageMode::local();
+        let pool = Arc::new(crate::pool::ProjectPool::new(data, 8, storage));
+        let disk = crate::disk_gate::DiskCapacityState::disabled();
+        let router = Arc::new(MsgRouter::new(Arc::clone(&pool), disk).unwrap());
+        let app = otlp_http_router(Arc::clone(&router), crate::auth::AuthMode::Open, 1 << 20);
+        let send = async |path: &str, body: String| {
+            let request = axum::http::Request::post(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        };
+        let stored = |table: &str| -> i64 {
+            let readers = pool.create_project("default").unwrap();
+            let reader = readers.get().unwrap();
+            reader
+                .query_row(&format!("SELECT count(*) FROM lake.{table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+
+        for (path, table, request) in requests("two words", 1) {
+            send(path, request.to_string()).await;
+            send(path, format!("{request:#}")).await;
+            send(path, request.to_string().replace(':', " :\r\n\t")).await;
+            assert_eq!(stored(table), 2, "{table}: one request, both records");
+        }
+        for (path, table, request) in requests("two  words", 1) {
+            send(path, request.to_string()).await;
+            assert_eq!(stored(table), 4, "{table}: whitespace in a string");
+        }
+        for (path, table, mut request) in requests("two words", 2) {
+            send(path, request.to_string()).await;
+            assert_eq!(stored(table), 6, "{table}: one nanosecond later");
+            request["aFieldSigiroDoesNotKnow"] = 1.into();
+            send(path, request.to_string()).await;
+            assert_eq!(stored(table), 8, "{table}: another field");
+        }
+        router.shutdown_and_wait().await.unwrap();
     }
 }
 

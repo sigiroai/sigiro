@@ -331,6 +331,36 @@ async fn a_retried_request_is_stored_once_even_after_a_restart() {
     router.shutdown_and_wait().await.unwrap();
 }
 
+/// #288: only whitespace outside strings is left out of a JSON request's key.
+#[test]
+fn a_json_request_key_ignores_layout_and_nothing_else() {
+    let key = |json: &str| RequestKey::of_json("logs", json.as_bytes());
+    let compact = r#"{"a":["x \" y\\",1],"b":"{ }"}"#;
+
+    assert_eq!(
+        key(compact),
+        RequestKey::of("logs", compact.as_bytes()),
+        "a compact body keeps the key stored before #288"
+    );
+    assert_eq!(
+        key(compact),
+        key("\r\n{ \"a\" : [\t\"x \\\" y\\\\\" , 1 ] ,\n\"b\" : \"{ }\" } ")
+    );
+    for other in [
+        r#"{"a":["x  \" y\\",1],"b":"{ }"}"#,
+        r#"{"a":["x \"y\\",1],"b":"{ }"}"#,
+        r#"{"a":["x \" y\\",1],"b":"{}"}"#,
+        r#"{"a":["x \" y\\",1],"b":"{ }","c":1}"#,
+        r#"{"b":"{ }","a":["x \" y\\",1]}"#,
+    ] {
+        assert_ne!(key(compact), key(other), "{other}");
+    }
+    assert_ne!(
+        key(compact),
+        RequestKey::of_json("traces", compact.as_bytes())
+    );
+}
+
 #[tokio::test]
 async fn queued_bytes_are_bounded_and_a_full_budget_rejects_after_waiting() {
     let budget = QueueBudget::new(8 * PERMIT_BYTES, 4 * PERMIT_BYTES);

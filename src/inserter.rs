@@ -196,18 +196,33 @@ struct QueuePermit {
 }
 
 /// The identity of one OTLP export request: a hash of its signal and its
-/// decompressed body. An exporter that retries resends the same bytes, so a
+/// decompressed body. An exporter that retries resends the same content, so a
 /// retry has the same key, and a committed key is not stored again (#187).
+///
+/// The key must never match for two requests that differ. So it is not made
+/// from the decoded request: decoding drops fields sigiro does not know, and
+/// stored rows drop nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RequestKey([u8; 16]);
 
 impl RequestKey {
+    /// The key of a protobuf body: its exact bytes.
     pub fn of(signal: &str, body: &[u8]) -> Self {
+        Self::hash(signal, std::iter::once(body))
+    }
+
+    /// The key of a JSON body, whatever whitespace it is laid out with (#288).
+    /// Without any, it is the key [`RequestKey::of`] gives the same bytes.
+    pub fn of_json(signal: &str, body: &[u8]) -> Self {
+        Self::hash(signal, json_without_whitespace(body))
+    }
+
+    fn hash<'a>(signal: &str, body: impl Iterator<Item = &'a [u8]>) -> Self {
         use sha2::Digest;
         let mut hasher = sha2::Sha256::new();
         hasher.update(signal.as_bytes());
         hasher.update([0]);
-        hasher.update(body);
+        body.for_each(|part| hasher.update(part));
         let digest = hasher.finalize();
         let mut key = [0; 16];
         key.copy_from_slice(&digest[..16]);
@@ -217,6 +232,22 @@ impl RequestKey {
     fn hex(&self) -> String {
         hex::encode(self.0)
     }
+}
+
+/// The parts of a JSON text between the whitespace that only lays it out;
+/// whitespace inside a string is content and stays. Such whitespace is always
+/// next to punctuation in valid JSON, so two different documents stay different.
+fn json_without_whitespace(json: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let (mut in_string, mut escaped) = (false, false);
+    json.split(move |byte| {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            _ => {}
+        }
+        !in_string && matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+    })
 }
 
 /// How long a committed request key is remembered. Exporters retry within
