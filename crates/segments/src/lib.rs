@@ -114,7 +114,7 @@ pub(crate) fn timestamp_field(name: &str) -> Field {
 
 /// A column of views: for each of `rows`, the text `distinct` has at that index. Text that many
 /// rows share is stored once this way, and each row costs 16 bytes.
-fn repeat(distinct: &StringViewBuilder, rows: &UInt32Array) -> Result<ArrayRef, ArrowError> {
+pub fn repeat(distinct: &StringViewBuilder, rows: &UInt32Array) -> Result<ArrayRef, ArrowError> {
     arrow::compute::take(&distinct.finish_cloned(), rows, None)
 }
 

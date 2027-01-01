@@ -87,7 +87,7 @@ The OpenTelemetry semantic conventions (registry and schema renames) the server 
 | `log_attributes`      | `VARCHAR`            | —            | Log attributes as JSON text.                 |
 | `template_id`         | `UBIGINT`            | —            | DRAIN log-template hash.                     |
 | `template_values`     | `VARCHAR`            | —            | Original variable tokens as JSON array text. |
-| `template_text`       | `VARCHAR`            | —            | DRAIN-classified log template.               |
+| `template_text`       | `VARCHAR`            | —            | DRAIN log template; covers the first 1 KB or 64 words of a longer body. |
 
 ## `sigiro_metrics_gauge`
 

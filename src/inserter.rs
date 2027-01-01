@@ -32,11 +32,15 @@
 //! still running at the deadline is interrupted and reported.
 
 use anyhow::{Context, Result};
-use arrow::array::{Array, AsArray, StringArray, UInt64Array};
+use arrow::array::{
+    Array, ArrayBuilder, AsArray, StringArray, StringBuilder, StringViewBuilder, UInt32Builder,
+    UInt64Builder,
+};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use dashmap::DashMap;
 use duckdb::Connection;
-use sigiro_segments::MetricBatches;
+use sigiro_segments::{MetricBatches, repeat};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1641,59 +1645,47 @@ impl Tables {
     /// Run DRAIN on each log body and append its classification to the same row.
     #[instrument(skip_all, fields(rows = batch.num_rows()))]
     fn classify_logs(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let body_idx = batch
-            .schema()
-            .index_of("body")
-            .context("sigiro_logs missing body column")?;
-        let body_col = batch
-            .column(body_idx)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| anyhow::anyhow!("body column is not StringArray"))?;
+        let bodies = batch
+            .column_by_name("body")
+            .context("sigiro_logs missing body column")?
+            .as_string_opt::<i32>()
+            .context("body column is not a string")?;
 
-        let mut template_ids = Vec::with_capacity(batch.num_rows());
-        let mut template_values = Vec::with_capacity(batch.num_rows());
-        let mut template_texts = Vec::with_capacity(batch.num_rows());
-        for i in 0..batch.num_rows() {
-            let body = body_col.value(i);
-            let (template, id, values) = self.drain.classify(body);
-            template_ids.push(id);
-
-            let values_json =
-                serde_json::to_string(&values).expect("values must serialize to JSON");
-            template_values.push(values_json);
-            template_texts.push(template);
+        let mut ids = UInt64Builder::with_capacity(bodies.len());
+        let mut values = StringBuilder::new();
+        let mut templates = StringViewBuilder::new();
+        let mut template_of_row = UInt32Builder::with_capacity(bodies.len());
+        let mut known = std::collections::HashMap::new();
+        for row in 0..bodies.len() {
+            let line = self.drain.classify(bodies.value(row));
+            ids.append_value(line.id);
+            values.append_value(serde_json::to_string(&line.values)?);
+            let template = *known.entry(line.id).or_insert_with(|| {
+                templates.append_value(&line.template);
+                templates.len() as u32 - 1
+            });
+            template_of_row.append_value(template);
         }
 
         let mut columns = batch.columns().to_vec();
-        columns.push(Arc::new(UInt64Array::from(template_ids)));
-        columns.push(Arc::new(StringArray::from(template_values)));
-        columns.push(Arc::new(StringArray::from(template_texts)));
+        columns.push(Arc::new(ids.finish()));
+        columns.push(Arc::new(values.finish()));
+        columns.push(repeat(&templates, &template_of_row.finish())?);
 
-        let mut fields: Vec<arrow::datatypes::Field> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.as_ref().clone())
-            .collect();
-        fields.push(arrow::datatypes::Field::new(
-            "template_id",
-            arrow::datatypes::DataType::UInt64,
-            true,
-        ));
-        fields.push(arrow::datatypes::Field::new(
+        let mut fields: Vec<Arc<Field>> = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("template_id", DataType::UInt64, true)));
+        fields.push(Arc::new(Field::new(
             "template_values",
-            arrow::datatypes::DataType::Utf8,
+            DataType::Utf8,
             true,
-        ));
-        fields.push(arrow::datatypes::Field::new(
+        )));
+        fields.push(Arc::new(Field::new(
             "template_text",
-            arrow::datatypes::DataType::Utf8,
+            DataType::Utf8View,
             true,
-        ));
-        let schema = Arc::new(arrow::datatypes::Schema::new(fields));
-
-        RecordBatch::try_new(schema, columns).context("failed to add template columns")
+        )));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .context("failed to add template columns")
     }
 
     #[tracing::instrument(skip_all, fields(project_id = %project_id, days))]
