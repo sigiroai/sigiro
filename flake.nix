@@ -68,6 +68,9 @@
       version = cargoToml.package.version;
       toolchainFile = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
 
+      # Thirteen characters, as rust.nix wants: of a clean commit, or `abc1234-dirty`.
+      revision = if self ? rev then lib.substring 0 13 self.rev else self.dirtyShortRev or null;
+
       perSystem =
         system:
         let
@@ -113,7 +116,7 @@
           # textplot, whose text charts queries may draw, and the host readers
           # cpustat, loadavg, memstat, fsstat, netif, procstat and launchd
           # (src/host_metrics.rs).
-          duckdb = nixpkgs.legacyPackages.${system}.pkgsStatic.callPackage duckdb-static.lib.package {
+          duckdb = pkgs.pkgsStatic.callPackage duckdb-static.lib.package {
             communityExtensions = [
               "cpustat"
               "fsstat"
@@ -212,26 +215,29 @@
           # One image per Linux system, all assembled by this system's tools
           # from the binaries the others build.
           containerTools = nix2container.packages.${system};
-          linuxImages = lib.mapAttrs (
-            architecture: imageSystem:
-            pkgs.callPackage ./nix/image.nix {
-              inherit version architecture;
-              inherit (containerTools) nix2container;
-              inherit (bySystem.${imageSystem}.packages) sigiro;
-            }
-          ) imageSystems;
+          linuxImages =
+            sigiroOf:
+            lib.mapAttrs (
+              architecture: imageSystem:
+              pkgs.callPackage ./nix/image.nix {
+                inherit version architecture;
+                inherit (containerTools) nix2container;
+                sigiro = sigiroOf bySystem.${imageSystem}.packages.sigiro-unstamped;
+              }
+            ) imageSystems;
           hostArchitecture = pkgs.stdenv.hostPlatform.go.GOARCH;
           # `.githooks/pre-commit` runs this with `nix run .#pre-commit`.
           pre-commit = pkgs.callPackage ./nix/pre-commit.nix { toolchain = buildToolchain; };
-          sigiro = rust.bundle {
-            inherit dashboard docs;
-            # `sigiro --version` names the commit.
-            commit = self.shortRev or self.dirtyShortRev or null;
-          };
+          # Built without the commit, so that a commit which changes nothing in it builds nothing.
+          unstamped = rust.bundle { inherit dashboard docs; };
+          # `sigiro --version` names the commit.
+          stamped = unstamped: rust.stamp { inherit unstamped revision; };
+          sigiro = stamped unstamped;
         in
         {
           packages = {
             default = sigiro;
+            sigiro-unstamped = unstamped;
             inherit
               sigiro
               dashboard
@@ -257,25 +263,27 @@
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             # This system's image: `nix run .#image.copyToDockerDaemon`.
-            image = linuxImages.${hostArchitecture};
+            image = (linuxImages stamped).${hostArchitecture};
             # Every Linux platform under one tag (nix/publish-image.nix).
             publish-image = pkgs.callPackage ./nix/publish-image.nix {
               skopeo = containerTools.skopeo-nix2container;
-              images = linuxImages;
+              images = linuxImages stamped;
             };
           };
 
           checks =
             rust.checks
             // {
-              inherit sigiro pre-commit;
+              # What CI builds and keeps. The commit is added to it afterwards.
+              sigiro = unstamped;
+              inherit pre-commit;
               ast-grep = pkgs.callPackage ./nix/ast-grep-check.nix { };
               javascript = pkgs.callPackage ./nix/javascript-check.nix {
                 inherit version;
                 dashboardDeps = dashboard.pnpmDeps;
                 wwwDeps = docs.pnpmDeps;
               };
-              portable = rust.portable sigiro;
+              portable = rust.portable unstamped;
             }
             // lib.optionalAttrs (kani != null) {
               kani = pkgs.callPackage ./nix/kani-check.nix {
@@ -289,9 +297,9 @@
             // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               image = pkgs.callPackage ./nix/image-check.nix {
                 skopeo = containerTools.skopeo-nix2container;
-                image = linuxImages.${hostArchitecture};
+                image = (linuxImages lib.id).${hostArchitecture};
                 architecture = hostArchitecture;
-                inherit sigiro;
+                sigiro = unstamped;
               };
             }
             # NixOS VM tests need KVM, which GitHub offers only on x86_64 runners.
@@ -306,6 +314,7 @@
                   '';
               nixos-module = pkgs.callPackage ./nix/nixos-test.nix {
                 module = self.nixosModules.default;
+                package = unstamped;
               };
             };
 

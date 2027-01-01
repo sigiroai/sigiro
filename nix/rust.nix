@@ -180,6 +180,33 @@ let
     }
   );
 
+  # What `bundle` says its commit is. `stamp` writes the real one over it.
+  revisionPlaceholder = "@sigiro-rev@@";
+
+  # `unstamped`, a `bundle` for any system, with its commit filled in. The binary depends on the
+  # sources alone, and only this copy of it on the commit, which takes a second to make.
+  stamp =
+    { unstamped, revision }:
+    if revision == null then
+      unstamped
+    else
+      assert lib.stringLength revision == lib.stringLength revisionPlaceholder;
+      stdenv.mkDerivation {
+        inherit (unstamped) pname version meta;
+        dontUnpack = true;
+        dontStrip = true;
+        nativeBuildInputs = lib.optionals stdenv.hostPlatform.isDarwin [ darwin.sigtool ];
+        installPhase = ''
+          mkdir -p "$out"
+          cp -r --no-preserve=mode ${unstamped}/. "$out"
+          chmod +x "$out/bin/sigiro"
+          LC_ALL=C sed -i 's/${revisionPlaceholder}/${revision}/g' "$out/bin/sigiro"
+          LC_ALL=C grep -qa '(${revision})' "$out/bin/sigiro"
+          ${lib.optionalString stdenv.hostPlatform.isDarwin ''codesign --force --sign - "$out/bin/sigiro"''}
+        '';
+        allowedReferences = [ ];
+      };
+
   # sigiro without the dashboard or docs. Used to print the OpenAPI spec the
   # docs render, which breaks the cycle "binary embeds docs, docs describe the
   # binary's API".
@@ -195,7 +222,6 @@ let
     {
       dashboard,
       docs,
-      commit ? null,
     }:
     craneLib.buildPackage (
       binArgs
@@ -208,14 +234,12 @@ let
           cp -r ${docs}/dist-mcp www/dist-mcp
           chmod -R u+w dashboard www
         '';
-        env =
-          binArgs.env
-          // {
-            # build.rs fails rather than ship a binary without its UI or manual.
-            SIGIRO_REQUIRE_DASHBOARD = "1";
-            SIGIRO_REQUIRE_DOCS = "1";
-          }
-          // lib.optionalAttrs (commit != null) { SIGIRO_BUILD_COMMIT = commit; };
+        env = binArgs.env // {
+          # build.rs fails rather than ship a binary without its UI or manual.
+          SIGIRO_REQUIRE_DASHBOARD = "1";
+          SIGIRO_REQUIRE_DOCS = "1";
+          SIGIRO_BUILD_COMMIT = revisionPlaceholder;
+        };
 
         # A portable binary must not need anything from the store at run
         # time. Nix records a runtime dependency for every store path found in
@@ -242,6 +266,7 @@ in
     src
     unbundled
     bundle
+    stamp
     binArtifacts
     workspaceArtifacts
     wasmArtifacts

@@ -3,7 +3,11 @@
 # the firewall open, and a login shell's client commands must still find it.
 # Checks readiness, the bind boundary, OTLP ingest and SQL, persistence across
 # a restart, and the data directory's ownership.
-{ testers, module }:
+{
+  testers,
+  module,
+  package,
+}:
 testers.runNixOSTest {
   name = "sigiro-nixos-module";
 
@@ -11,6 +15,7 @@ testers.runNixOSTest {
     { pkgs, ... }:
     {
       imports = [ module ];
+      services.sigiro = { inherit package; };
       environment.systemPackages = [ pkgs.curl ];
     };
 
