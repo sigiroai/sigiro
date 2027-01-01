@@ -16,7 +16,7 @@ import * as React from "react";
 
 import { toUrlString, type DateTimeRangeValue } from "@/lib/sigiro/time-window";
 
-import { query, type Row } from "./query";
+import { query, queryAll } from "./query";
 import { resolveTimeWindow } from "./time-window";
 
 /**
@@ -234,13 +234,17 @@ export type Window = { from: Date; to: Date; service: string };
  * One panel's SQL over the header's window and service, re-run on refresh and
  * live ticks (each moves the window, so the SQL text is the cache key).
  */
-export function useSql(name: string, sql: (window: Window) => string) {
+function useWindowSql<T>(
+  name: string,
+  sql: (window: Window) => string,
+  run: (sql: string, signal: AbortSignal) => Promise<T>
+) {
   const { from, to, service, windowKey, windowError, tick } = useControls();
   const text = sql({ from, to, service });
   const scope = JSON.stringify([windowKey, service]);
-  return useQuery<Row[]>({
+  return useQuery<T>({
     queryKey: [name, text, scope, tick],
-    queryFn: ({ signal }) => query(text, signal),
+    queryFn: ({ signal }) => run(text, signal),
     enabled: windowError === null,
 
     placeholderData: (previous, previousQuery) =>
@@ -248,3 +252,11 @@ export function useSql(name: string, sql: (window: Window) => string) {
     retry: false,
   });
 }
+
+/** Every row of a panel's SQL; a result the server cut off is an error. */
+export const useSql = (name: string, sql: (window: Window) => string) =>
+  useWindowSql(name, sql, queryAll);
+
+/** A panel's SQL that is still useful cut off; the caller shows that it is. */
+export const usePartialSql = (name: string, sql: (window: Window) => string) =>
+  useWindowSql(name, sql, query);

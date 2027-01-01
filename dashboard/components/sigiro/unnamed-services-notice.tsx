@@ -2,8 +2,8 @@
 
 import { IconAlertTriangle } from "@tabler/icons-react";
 
-import { useSql } from "@/lib/sigiro/controls";
-import { ts } from "@/lib/sigiro/query";
+import { usePartialSql } from "@/lib/sigiro/controls";
+import { returnedRows, ts } from "@/lib/sigiro/query";
 
 /** Names sigiro stores when an application sets no `service.name`. */
 const UNNAMED_SERVICE_SQL =
@@ -16,7 +16,7 @@ const UNNAMED_SERVICE_SQL =
  * reader learns the sending application needs `OTEL_SERVICE_NAME`.
  */
 export function UnnamedServicesNotice() {
-  const unnamed = useSql("unnamed-services", (w) => {
+  const unnamed = usePartialSql("unnamed-services", (w) => {
     const window = `timestamp >= ${ts(w.from)} AND timestamp < ${ts(w.to)}`;
     const names = [
       "sigiro_spans",
@@ -31,7 +31,7 @@ export function UnnamedServicesNotice() {
       .join(" UNION ");
     return `SELECT service_name AS s FROM (${names}) ORDER BY 1 LIMIT 10`;
   });
-  const names = (unnamed.data ?? [])
+  const names = returnedRows(unnamed.data)
     .map((row) => String(row.s ?? ""))
     .filter(Boolean);
   if (names.length === 0) return null;
@@ -50,7 +50,8 @@ export function UnnamedServicesNotice() {
             <code>{name}</code>
           </span>
         ))}
-        . Set <code>OTEL_SERVICE_NAME</code> on the sending application.
+        {unnamed.data?.truncated && " and others"}. Set{" "}
+        <code>OTEL_SERVICE_NAME</code> on the sending application.
       </span>
     </div>
   );

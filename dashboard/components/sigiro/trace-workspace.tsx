@@ -258,8 +258,8 @@ export function TraceWorkspace({
       )}
       {truncated && (
         <p className="border-b bg-amber-500/10 px-4 py-2 text-sm" role="status">
-          Showing the first 2,000 spans. Timeline and totals describe this
-          subset, not the complete trace.
+          Showing the first {rows.length.toLocaleString()} spans. Timeline and
+          totals describe this subset, not the complete trace.
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2 border-b p-2">

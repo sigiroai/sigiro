@@ -5,10 +5,11 @@ import * as React from "react";
 import { DataTableAuto } from "@/components/data-table/data-table-auto";
 import { Button } from "@/components/observability/primitives";
 import { RequestState } from "@/components/observability/request-state";
+import { TruncatedNotice } from "@/components/sigiro/truncated-notice";
 import { Label } from "@/components/ui/label";
 import { Collapsible } from "@/components/ui/parts";
 import { Textarea } from "@/components/ui/textarea";
-import { query, type Row } from "@/lib/sigiro/query";
+import { query, returnedRows, type Row } from "@/lib/sigiro/query";
 
 const DEFAULT_SQL = `SELECT service_name, severity_text, count(*) AS n
 FROM sigiro_logs
@@ -20,7 +21,7 @@ type QueryState =
   | { kind: "idle" }
   | { kind: "running"; sql: string }
   | { kind: "error"; sql: string; message: string }
-  | { kind: "ready"; sql: string; id: number; rows: Row[] };
+  | { kind: "ready"; sql: string; id: number; rows: Row[]; truncated: boolean };
 
 /** SQL and authorization contracts stay on /v1/query; this owns only the UI lifecycle. */
 export default function SqlPage() {
@@ -38,13 +39,14 @@ export default function SqlPage() {
     request.current = controller;
     setState({ kind: "running", sql: submitted });
     try {
-      const rows = await query(submitted, controller.signal);
+      const result = await query(submitted, controller.signal);
       if (request.current === controller && !controller.signal.aborted) {
         setState({
           kind: "ready",
           sql: submitted,
           id: ++resultId.current,
-          rows,
+          rows: returnedRows(result),
+          truncated: result.truncated,
         });
       }
     } catch (failure) {
@@ -163,6 +165,14 @@ export default function SqlPage() {
           data-table="sql"
           data-rows={state.rows.length}
         >
+          {state.truncated && (
+            <TruncatedNotice>
+              Incomplete result: the server returned the first{" "}
+              {state.rows.length.toLocaleString()} rows and cut off the rest at
+              its row limit. Counts and filters below cover only these rows.
+              Aggregate or narrow the query to see everything.
+            </TruncatedNotice>
+          )}
           {state.rows.length === 0 ? (
             <RequestState
               kind="empty"

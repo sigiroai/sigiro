@@ -14,20 +14,20 @@ import {
 } from "@/components/ui/select"
 import { Toggle } from "@/components/ui/toggle"
 import { TimeRangePicker } from "@/components/sigiro/time-range-picker"
-import { useControls, useSql } from "@/lib/sigiro/controls"
-import { ts } from "@/lib/sigiro/query"
+import { useControls, usePartialSql } from "@/lib/sigiro/controls"
+import { returnedRows, ts } from "@/lib/sigiro/query"
 
 const ALL = "__all__"
 
 /** Services seen in the window, for the header's service filter. */
 function ServiceSelect() {
   const { service, setService } = useControls()
-  const services = useSql(
+  const services = usePartialSql(
     "service-list",
     (w) =>
       `SELECT DISTINCT service_name AS s FROM sigiro_spans WHERE timestamp >= ${ts(w.from)} AND timestamp < ${ts(w.to)} UNION SELECT DISTINCT service_name FROM sigiro_logs WHERE timestamp >= ${ts(w.from)} AND timestamp < ${ts(w.to)} ORDER BY 1`
   )
-  const names = (services.data ?? []).map((row) => String(row.s ?? "")).filter(Boolean)
+  const names = returnedRows(services.data).map((row) => String(row.s ?? "")).filter(Boolean)
   if (service && !names.includes(service)) names.unshift(service)
   return (
     <Select
@@ -46,6 +46,11 @@ function ServiceSelect() {
             {name}
           </SelectItem>
         ))}
+        {services.data?.truncated && (
+          <SelectItem value="__truncated__" disabled className="rounded-lg">
+            More services not listed (row limit)
+          </SelectItem>
+        )}
       </SelectContent>
     </Select>
   )

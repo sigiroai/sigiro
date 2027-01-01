@@ -3,7 +3,8 @@ import { BROWSER_CLIENT_SCOPE, createBrowserOAuth } from "./browser-oauth";
 /**
  * The dashboard's only data source: `POST /v1/query` with the signed-in
  * reader's bearer token. Every panel sends its own SQL and the server does the
- * aggregation, so nothing is capped or sampled in the browser.
+ * aggregation, so nothing is sampled in the browser. The server does cap rows
+ * (`SIGIRO_MAX_RESULT_ROWS`); {@link QueryResult} says when it did.
  */
 
 export const auth = createBrowserOAuth({
@@ -15,6 +16,27 @@ export const auth = createBrowserOAuth({
 
 export type Cell = string | number | boolean | null;
 export type Row = Record<string, Cell>;
+
+/**
+ * A cut-off result has no `rows`, so code that reads them does not type-check
+ * until it says what happens to an incomplete one.
+ */
+export type QueryResult =
+  | { truncated: false; rows: Row[] }
+  | { truncated: true; firstRows: Row[] };
+
+/** What came back, complete or not: only for views that show `truncated`. */
+export const returnedRows = (result: QueryResult | undefined): Row[] =>
+  result === undefined ? [] : result.truncated ? result.firstRows : result.rows;
+
+export class TruncatedError extends Error {
+  constructor(rows: number) {
+    super(
+      `The server cut this result off at its limit of ${rows.toLocaleString()} rows. Narrow the time range or filters.`
+    );
+    this.name = "TruncatedError";
+  }
+}
 
 export class QueryError extends Error {
   constructor(
@@ -101,7 +123,10 @@ export function authHeaders(): Record<string, string> {
   return { authorization: `Bearer ${token}` };
 }
 
-export async function query(sql: string, signal?: AbortSignal): Promise<Row[]> {
+export async function query(
+  sql: string,
+  signal?: AbortSignal
+): Promise<QueryResult> {
   const authorization = authHeaders();
   await acquire();
   try {
@@ -127,11 +152,24 @@ export async function query(sql: string, signal?: AbortSignal): Promise<Row[]> {
         if (response.status === 401) auth.forget();
         throw new QueryError(response.status, detailOf(text));
       }
-      return JSON.parse(text) as Row[];
+      const rows = JSON.parse(text) as Row[];
+      return response.headers.get("x-sigiro-truncated") === "true"
+        ? { truncated: true, firstRows: rows }
+        : { truncated: false, rows };
     }
   } finally {
     release();
   }
+}
+
+/** Every row, or a {@link TruncatedError}: for values a cut would falsify. */
+export async function queryAll(
+  sql: string,
+  signal?: AbortSignal
+): Promise<Row[]> {
+  const result = await query(sql, signal);
+  if (result.truncated) throw new TruncatedError(result.firstRows.length);
+  return result.rows;
 }
 
 export const sqlString = (value: string) => `'${value.replaceAll("'", "''")}'`;

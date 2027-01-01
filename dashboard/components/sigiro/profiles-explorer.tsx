@@ -16,6 +16,7 @@ import { EvilBarChart } from "@/components/evilcharts/charts/recharts-bar-chart"
 import type { ChartConfig } from "@/components/evilcharts/ui/recharts-chart";
 import { RequestState } from "@/components/observability/request-state";
 import { Flamegraph } from "@/components/sigiro/flamegraph";
+import { TruncatedNotice } from "@/components/sigiro/truncated-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -83,7 +84,13 @@ import {
   type LabelFilter,
   type ProfileQuery,
 } from "@/lib/sigiro/profiles";
-import { bucketFor, num, query } from "@/lib/sigiro/query";
+import {
+  bucketFor,
+  num,
+  query,
+  queryAll,
+  returnedRows,
+} from "@/lib/sigiro/query";
 
 const COMPARE = ["off", "previous", "1h", "1d"] as const;
 type Compare = (typeof COMPARE)[number];
@@ -100,12 +107,16 @@ const parseLabel = (s: string): LabelFilter | undefined => {
   return i > 0 ? { key: s.slice(0, i), value: s.slice(i + 1) } : undefined;
 };
 
-function useSqlQuery(name: string, sql: string | undefined) {
+function useSqlQuery<T>(
+  name: string,
+  sql: string | undefined,
+  run: (sql: string, signal: AbortSignal) => Promise<T>
+) {
   const { tick } = useControls();
   return useQuery({
     queryKey: [name, sql, tick],
     enabled: Boolean(sql),
-    queryFn: ({ signal }) => query(sql!, signal),
+    queryFn: ({ signal }) => run(sql!, signal),
     retry: false,
   });
 }
@@ -172,7 +183,8 @@ export function ProfilesExplorer() {
 
   const services = useSqlQuery(
     "profile-services",
-    invalidRange ? undefined : servicesSql(from, to)
+    invalidRange ? undefined : servicesSql(from, to),
+    queryAll
   );
   const serviceNames = (services.data ?? []).map((row) => String(row.s));
   const activeService = service || serviceNames[0] || "";
@@ -181,7 +193,8 @@ export function ProfilesExplorer() {
 
   const types = useSqlQuery(
     "profile-types",
-    serviceAvailable ? typesSql(activeService, from, to) : undefined
+    serviceAvailable ? typesSql(activeService, from, to) : undefined,
+    queryAll
   );
   const typeRows = (types.data ?? []).map((row) => ({
     type: String(row.type),
@@ -226,22 +239,25 @@ export function ProfilesExplorer() {
         }
       : undefined;
 
-  const stacks = useSqlQuery("profile-stacks", q && stacksSql(q));
-  const summary = useSqlQuery("profile-summary", q && summarySql(q));
+  const stacks = useSqlQuery("profile-stacks", q && stacksSql(q), query);
+  const summary = useSqlQuery("profile-summary", q && summarySql(q), queryAll);
   const baseStacks = useSqlQuery(
     "profile-stacks-base",
-    qBase && stacksSql(qBase)
+    qBase && stacksSql(qBase),
+    query
   );
   const baseSummary = useSqlQuery(
     "profile-summary-base",
-    qBase && summarySql(qBase)
+    qBase && summarySql(qBase),
+    queryAll
   );
   const bucket = bucketFor(from, to);
   const timeline = useSqlQuery(
     "profile-timeline",
-    q && timelineSql(q, bucket.sql)
+    q && timelineSql(q, bucket.sql),
+    queryAll
   );
-  const labelOptions = useSqlQuery("profile-labels", q && labelsSql(q));
+  const labelOptions = useSqlQuery("profile-labels", q && labelsSql(q), query);
 
   const snapshot = isSnapshot(activeType);
   const snaps = Math.max(1, num(summary.data?.[0]?.snapshots));
@@ -250,9 +266,12 @@ export function ProfilesExplorer() {
   const scale = snapshot ? 1 / snaps : 1;
   const baseScale = snapshot ? 1 / baseSnaps : 1;
 
-  const current = React.useMemo(() => toStacks(stacks.data), [stacks.data]);
+  const current = React.useMemo(
+    () => toStacks(returnedRows(stacks.data)),
+    [stacks.data]
+  );
   const baseline = React.useMemo(
-    () => toStacks(baseStacks.data),
+    () => toStacks(returnedRows(baseStacks.data)),
     [baseStacks.data]
   );
   const diff = compare !== "off";
@@ -422,11 +441,12 @@ export function ProfilesExplorer() {
           </SelectContent>
         </Select>
         <LabelPicker
-          options={(labelOptions.data ?? []).map((row) => ({
+          options={returnedRows(labelOptions.data).map((row) => ({
             key: String(row.key),
             value: String(row.val),
             total: num(row.total),
           }))}
+          truncated={labelOptions.data?.truncated ?? false}
           unit={unit}
           onPick={addLabel}
         />
@@ -608,6 +628,13 @@ export function ProfilesExplorer() {
         ))}
       {resultsReady && (
         <>
+          {(stacks.data?.truncated || baseStacks.data?.truncated) && (
+            <TruncatedNotice>
+              The server cut off the stacks at its row limit and returned only
+              the largest. Totals, the flame graph and top functions below leave
+              out the rest. Narrow the time range or filters.
+            </TruncatedNotice>
+          )}
           <div className="grid shrink-0 grid-cols-2 gap-4 lg:grid-cols-4">
             <Stat
               title={snapshot ? "Average per collection" : "Total"}
@@ -763,10 +790,12 @@ function Stat({
 
 function LabelPicker({
   options,
+  truncated,
   unit,
   onPick,
 }: {
   options: { key: string; value: string; total: number }[];
+  truncated: boolean;
   unit: string;
   onPick: (label: LabelFilter) => void;
 }) {
@@ -809,6 +838,12 @@ function LabelPicker({
               </CommandGroup>
             ))}
           </CommandList>
+          {truncated && (
+            <p className="text-muted-foreground border-t px-3 py-2 text-xs">
+              Largest labels only; the rest are over the server&apos;s row
+              limit.
+            </p>
+          )}
         </Command>
       </PopoverContent>
     </Popover>
