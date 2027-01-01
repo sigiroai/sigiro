@@ -9,8 +9,7 @@ publish = false
 # Must build for both the native binary and wasm32-unknown-unknown, so only
 # wasm-safe crates belong here: no tokio, tonic, axum or duckdb.
 [dependencies]
-drain3 = "0.3.0"
-regex = "1"
+drain3 = "0.4"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 tracing = "0.1"

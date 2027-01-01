@@ -4,5 +4,4 @@
 
 pub mod disk_gate;
 pub mod drain;
-mod log_mask;
 pub mod sql;
