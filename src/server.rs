@@ -2188,6 +2188,20 @@ async fn admin_status(
 mod legacy_removal_tests {
     use super::*;
 
+    /// The docs render the API reference from the checked-in file (nix/docs.nix).
+    #[test]
+    fn the_docs_describe_this_api() {
+        let mut served = serde_json::to_value(public_openapi()).unwrap();
+        served["info"]["version"] = "0.0.0".into();
+        let documented: serde_json::Value =
+            serde_json::from_str(include_str!("../www/openapi.json")).unwrap();
+        assert!(
+            served == documented,
+            "www/openapi.json is out of date. Update it with: \
+             nix run .#dev -- openapi | jq '.info.version = \"0.0.0\"' > www/openapi.json"
+        );
+    }
+
     #[test]
     fn public_openapi_has_no_diagnose_or_anomaly_routes() {
         assert!(!PUBLIC_SPEC.paths.paths.contains_key("/v1/diagnose"));

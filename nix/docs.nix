@@ -1,16 +1,17 @@
 # The docs' static export (www/dist-binary) and docs MCP snapshot
 # (www/dist-mcp) the binary embeds (src/docs.rs, src/docs_mcp.rs), built by
-# scripts/build-docs-export.sh. The API reference is rendered from `openapi`,
-# the spec of the binary being built, instead of the live sigiro.com one, so
-# the build is offline and the reference matches the binary.
+# scripts/build-docs-export.sh. The API reference is rendered from
+# www/openapi.json instead of the live sigiro.com spec, so the build is offline
+# and the reference matches the binary: a test in src/server.rs fails when the
+# file is not what the source describes. Asking a binary for it instead would
+# make every source edit compile one and rebuild the docs.
 {
   lib,
   stdenvNoCC,
   callPackage,
   gzip,
+  jq,
   version,
-  # A directory holding openapi.json.
-  openapi,
 }:
 let
   repo = ../.;
@@ -49,20 +50,25 @@ stdenvNoCC.mkDerivation {
   };
 
   passthru.node = project;
-  nativeBuildInputs = project.nativeBuildInputs ++ [ gzip ];
+  nativeBuildInputs = project.nativeBuildInputs ++ [
+    gzip
+    jq
+  ];
 
   postPatch = ''
     patchShebangs scripts
   '';
 
   env = {
-    SIGIRO_OPENAPI_SPEC = "${openapi}/openapi.json";
+    SIGIRO_OPENAPI_SPEC = "openapi.json";
     ASTRO_TELEMETRY_DISABLED = "1";
   };
 
   buildPhase = ''
     runHook preBuild
     ${project.install "www"}
+    # The checked-in file carries no version, so that a release does not change it.
+    jq --arg version "$version" '.info.version = $version' www/openapi.json > openapi.json
     scripts/build-docs-export.sh
     runHook postBuild
   '';

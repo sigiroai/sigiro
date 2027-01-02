@@ -149,10 +149,7 @@
             else
               null;
           dashboard = pkgs.callPackage ./nix/dashboard.nix { inherit version; };
-          docs = pkgs.callPackage ./nix/docs.nix {
-            inherit version;
-            inherit (rust) openapi;
-          };
+          docs = pkgs.callPackage ./nix/docs.nix { inherit version; };
           javascriptPackages = [
             pkgs.nodejs_24
             pkgs.pnpm_10
@@ -245,7 +242,7 @@
               duckdb
               ducklings-workers
               ;
-            inherit (rust) openapi unbundled;
+            inherit (rust) unbundled;
             cache-client = pkgs.cachix;
             # CI's secret scan; the pre-commit hook uses the same build.
             inherit (pkgs) gitleaks;

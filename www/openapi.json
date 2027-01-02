@@ -1,0 +1,985 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "sigiro API Reference",
+    "description": "Send OpenTelemetry to sigiro and query tenant-scoped raw telemetry.",
+    "license": {
+      "name": "FSL-1.1-ALv2",
+      "identifier": "FSL-1.1-ALv2"
+    },
+    "version": "0.0.0"
+  },
+  "paths": {
+    "/v1/auth/config": {
+      "get": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Read dashboard authentication mode",
+        "description": "Public bootstrap: a failed query is never evidence of an authentication mode.",
+        "operationId": "dashboard_auth_config",
+        "responses": {
+          "200": {
+            "description": "Explicit dashboard authentication mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardAuthConfig"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/ingest-keys": {
+      "get": {
+        "tags": [
+          "Ingest keys"
+        ],
+        "summary": "List ingest keys",
+        "description": "Every ingest key of the workspace, newest first, revoked ones included. The secret is never returned.",
+        "operationId": "list-ingest-keys",
+        "responses": {
+          "200": {
+            "description": "The workspace's ingest keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestKeysResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token"
+          },
+          "403": {
+            "description": "Not a user's own OAuth access token"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Ingest keys"
+        ],
+        "summary": "Create an ingest key",
+        "description": "Create a fixed key for a long-running service. Send it as `Authorization: Bearer <key>` (for example `OTEL_EXPORTER_OTLP_HEADERS=\"Authorization=Bearer <key>\"`). It sends telemetry to this workspace and cannot read anything. The response is the only time the key is shown: only its hash is stored.",
+        "operationId": "create-ingest-key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIngestKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new key, shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedIngestKey"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid name, or the workspace already has 50 active keys"
+          },
+          "401": {
+            "description": "Missing or invalid bearer token"
+          },
+          "403": {
+            "description": "Not a user's own OAuth access token"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/ingest-keys/{id}": {
+      "delete": {
+        "tags": [
+          "Ingest keys"
+        ],
+        "summary": "Revoke an ingest key",
+        "description": "Revoke a key by its id. Senders using it get 401 \"The ingest key has been revoked\" from then on. Revoking a revoked key succeeds again.",
+        "operationId": "revoke-ingest-key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The key id: the middle part of `sigiro_<id>_<secret>`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "description": "Missing or invalid bearer token"
+          },
+          "403": {
+            "description": "Not a user's own OAuth access token"
+          },
+          "404": {
+            "description": "The workspace has no key with this id"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/query": {
+      "post": {
+        "tags": [
+          "Telemetry"
+        ],
+        "summary": "Run a SQL query",
+        "description": "Readable tables, optionally qualified `lake.*` or `main.*`:\n\n- `sigiro_spans`\n- `sigiro_logs`\n- `sigiro_metrics_gauge`\n- `sigiro_metrics_sum`\n- `sigiro_metrics_histogram`\n- `sigiro_metrics_exp_histogram`\n- `sigiro_profiles`\n\n## What a query may do\n\nOne read-only statement: `SELECT`, `WITH` (including `WITH RECURSIVE`),\n`DESCRIBE`, `SUMMARIZE` or `PIVOT`. It may read the tables above and call\nany function on the reviewed default list of the DuckDB\n[gatekeeper](https://github.com/nozzle/duckdb-gatekeeper/blob/v0.4.5/inventories/default_identities.json)\nextension (v0.4.5): aggregates such as `string_agg`, `list` and `arg_max`,\nlist, JSON, string, date and math functions, and the `range` and `unnest`\ntable functions. It may also draw text charts with the\n[textplot](https://query.farm/products/extensions/textplot/) extension's\n`tp_bar`, `tp_sparkline`, `tp_sparkline_agg` and `tp_density`, for example\n`SELECT tp_sparkline_agg(duration ORDER BY timestamp) FROM sigiro_spans`.\nFile and network readers, settings, secrets, catalog\nmetadata (`information_schema`, `duckdb_*()`) and SQL that runs other SQL\nare refused. To see a table's columns, run `DESCRIBE sigiro_spans`. Lambdas\nuse DuckDB's `lambda x: ...` syntax; the old `x -> ...` form is an error.\n\nA refused query returns 400 with the rule it broke, for example\n`forbidden: function: function is not allowed: current_setting`. A\nrecursive CTE runs until the query timeout stops it.\n\n## Bound `timestamp` directly\n\nEvery `*timestamp` column is a `TIMESTAMPTZ`, the same type `now()`\nreturns, and every connection's time zone is UTC. Compare a column with\n`now()` or a literal without casting the column, so DuckDB can skip files\nwhose time range is outside the bound:\n\n```sql\nWHERE timestamp > now() - INTERVAL 1 HOUR\nWHERE timestamp > TIMESTAMPTZ '2026-08-31 08:00:00+00'\nWHERE timestamp > TIMESTAMP '2026-08-31 08:00:00'   -- read as UTC\nWHERE timestamp > make_timestamptz(1788163200000000)  -- microseconds\n```\n\nCasting the column (`timestamp::DATE`, `timestamp::TIMESTAMP`) converts\nevery row and opens every file.",
+        "operationId": "run-query",
+        "requestBody": {
+          "description": "One read-only statement (SELECT, WITH, DESCRIBE, SUMMARIZE or PIVOT) over the sigiro_* tables. File and network readers, settings and catalog metadata are refused. Bound timestamp columns with a literal TIMESTAMP rather than an expression built from now(), or statistics pruning is lost and the query reads every file.",
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              },
+              "example": "SELECT service_name, count(*) AS errors FROM sigiro_spans WHERE status_code = 2 AND timestamp >= TIMESTAMP '2026-09-11 12:00:00' AND timestamp < TIMESTAMP '2026-09-11 13:00:00' GROUP BY 1 ORDER BY 2 DESC"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Query results — one object per row, keyed by your SELECT's column names",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {}
+                },
+                "example": [
+                  {
+                    "errors": 128,
+                    "service_name": "checkout"
+                  },
+                  {
+                    "errors": 4,
+                    "service_name": "cart"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services": {
+      "get": {
+        "tags": [
+          "Telemetry"
+        ],
+        "summary": "List services",
+        "description": "Every service that has reported telemetry, with the first and last timestamp seen for each, as microseconds since the Unix epoch (`*_ts`) and RFC 3339 (`*_iso`). The entry point of an agent loop: pick a service here, then query its telemetry. Returns an error, never a partial list, if the number of services exceeds SIGIRO_MAX_RESULT_ROWS.",
+        "operationId": "list-services",
+        "responses": {
+          "200": {
+            "description": "Complete list of services",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServicesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Service count exceeds SIGIRO_MAX_RESULT_ROWS"
+          }
+        }
+      }
+    },
+    "/v1/services/{name}": {
+      "get": {
+        "tags": [
+          "Telemetry"
+        ],
+        "summary": "Describe one service",
+        "description": "What one service's telemetry looks like, read from the data: the span, log and resource attribute keys in a sample of up to 10,000 recent rows, with how often each appears and its JSON types, and every metric with its OTLP kind, temporality, monotonicity, unit, data point attribute keys and how to total it. Use it before writing SQL against a service you have not seen. An unknown name returns 404 with the closest known names.",
+        "operationId": "describe-service",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Service name, as listed by /v1/services",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "description": "Hours of telemetry to describe, ending now. Default 24, at most 720.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Service description",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceDescription"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No telemetry for this service name"
+          }
+        }
+      }
+    },
+    "/v1/traces/{trace_id}": {
+      "get": {
+        "tags": [
+          "Telemetry"
+        ],
+        "summary": "Fetch one whole trace",
+        "description": "Every span of one trace, parent links included, so a caller can rebuild the tree, each span once even if it was stored twice. Trace IDs come from any SQL query over `sigiro_spans`.",
+        "operationId": "get-trace",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "description": "Trace ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Trace detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceDetailResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AttributeKey": {
+        "type": "object",
+        "description": "One attribute key seen in the sample.",
+        "required": [
+          "scope",
+          "key",
+          "presence",
+          "types",
+          "promotion_candidate"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "otel_semconv": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OtelSemconv",
+                "description": "What the OpenTelemetry semantic conventions say about this key; absent\nfor a key they do not define (custom to the producer)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "presence": {
+            "type": "number",
+            "format": "double",
+            "description": "Share of sampled rows of this scope that carry the key, 0 to 1."
+          },
+          "promotion_candidate": {
+            "type": "boolean",
+            "description": "Frequent, one scalar type, and not a credential-like key."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`span`, `log` or `resource`."
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "DuckDB JSON types the values had, such as `VARCHAR`, `UBIGINT`, `DOUBLE`."
+          }
+        }
+      },
+      "CreateIngestKeyRequest": {
+        "type": "object",
+        "description": "Body of `POST /v1/ingest-keys`.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A label to tell keys apart, such as the service that uses it. 1 to 64\ncharacters; defaults to \"ingest key\"."
+          }
+        }
+      },
+      "CreatedIngestKey": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/IngestKeyInfo"
+          },
+          {
+            "type": "object",
+            "required": [
+              "key"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "The full key. Shown once; only its hash is stored."
+              }
+            }
+          }
+        ],
+        "description": "The one response that carries a secret."
+      },
+      "DashboardAuthConfig": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "open"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "issuer",
+              "mode"
+            ],
+            "properties": {
+              "issuer": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "oauth"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Public, credential-free dashboard bootstrap contract."
+      },
+      "IngestKeyInfo": {
+        "type": "object",
+        "description": "What a client may see about a key. Never carries the secret or its hash.",
+        "required": [
+          "id",
+          "name",
+          "created_ts",
+          "created_iso",
+          "created_by"
+        ],
+        "properties": {
+          "created_by": {
+            "type": "string",
+            "description": "Subject of the OAuth token that created the key."
+          },
+          "created_iso": {
+            "type": "string",
+            "description": "`created_ts` in RFC 3339 (UTC)."
+          },
+          "created_ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the key was created, microseconds since the Unix epoch."
+          },
+          "id": {
+            "type": "string",
+            "description": "Public key id: the middle part of `sigiro_<id>_<secret>`."
+          },
+          "last_used_iso": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`last_used_ts` in RFC 3339 (UTC)."
+          },
+          "last_used_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last use, microseconds since the Unix epoch; updated at most once a\nminute per key."
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_iso": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`revoked_ts` in RFC 3339 (UTC)."
+          },
+          "revoked_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Set once the key is revoked, microseconds since the Unix epoch."
+          }
+        }
+      },
+      "IngestKeysResponse": {
+        "type": "object",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngestKeyInfo"
+            }
+          }
+        }
+      },
+      "MetricShape": {
+        "type": "object",
+        "description": "One metric seen in the window.",
+        "required": [
+          "name",
+          "kind",
+          "points",
+          "attribute_keys",
+          "how_to_total"
+        ],
+        "properties": {
+          "attribute_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Data point attribute keys, which split one metric into series."
+          },
+          "how_to_total": {
+            "type": "string",
+            "description": "How to read a total from the stored points, from the metadata above."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`gauge`, `sum`, `histogram` or `exponential_histogram`."
+          },
+          "monotonic": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "otel_semconv": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OtelSemconv",
+                "description": "What the semantic conventions say about this metric name."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "points": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "temporality": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "OTLP aggregation temporality: `delta` or `cumulative`."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OtelSemconv": {
+        "type": "object",
+        "description": "A semantic convention entry, from `otel_semconv`.",
+        "properties": {
+          "caveat": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the old and new values are not interchangeable, when they are not.\nWithout a caveat, `otel_semconv_attr(attrs, '<renamed_to>')` reads both."
+          },
+          "defined_as": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The defined type (attributes) or unit (metrics)."
+          },
+          "deprecated": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is deprecated, such as `renamed`."
+          },
+          "renamed_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its current name, when it was renamed."
+          },
+          "stability": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`stable`, `development` and so on."
+          }
+        }
+      },
+      "SampledRows": {
+        "type": "object",
+        "required": [
+          "spans",
+          "logs"
+        ],
+        "properties": {
+          "logs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "spans": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ServiceBreakdownEntry": {
+        "type": "object",
+        "description": "Service duration breakdown with percentages.",
+        "required": [
+          "service",
+          "duration_us",
+          "percentage"
+        ],
+        "properties": {
+          "duration_us": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative inclusive duration of the service's spans, in microseconds."
+          },
+          "percentage": {
+            "type": "number",
+            "format": "double",
+            "description": "Percentage of cumulative inclusive span duration across all services."
+          },
+          "service": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceDescription": {
+        "type": "object",
+        "description": "GET /v1/services/{name}",
+        "required": [
+          "name",
+          "window_hours",
+          "sampled",
+          "attributes",
+          "metrics",
+          "otel_semconv_version"
+        ],
+        "properties": {
+          "attributes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttributeKey"
+            }
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricShape"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "otel_semconv_version": {
+            "type": "string",
+            "description": "The semantic conventions release `otel_semconv` fields come from; the full\ntable is queryable as `otel_semconv`."
+          },
+          "sampled": {
+            "$ref": "#/components/schemas/SampledRows",
+            "description": "Rows sampled per scope (newest first, at most 10,000 each)."
+          },
+          "window_hours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hours of telemetry the description covers, ending now.",
+            "minimum": 0
+          }
+        }
+      },
+      "ServiceEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "signals",
+          "total_count"
+        ],
+        "properties": {
+          "first_seen_iso": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`first_seen_ts` in RFC 3339 (UTC)."
+          },
+          "first_seen_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Earliest telemetry timestamp, microseconds since the Unix epoch."
+          },
+          "last_seen_iso": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`last_seen_ts` in RFC 3339 (UTC)."
+          },
+          "last_seen_ts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Latest telemetry timestamp, microseconds since the Unix epoch."
+          },
+          "name": {
+            "type": "string"
+          },
+          "signals": {
+            "$ref": "#/components/schemas/ServiceSignals"
+          },
+          "total_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ServiceSignals": {
+        "type": "object",
+        "required": [
+          "spans",
+          "logs",
+          "metrics",
+          "profiles"
+        ],
+        "properties": {
+          "logs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "metrics": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "profiles": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "spans": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ServicesResponse": {
+        "type": "object",
+        "description": "GET /v1/services — complete result only; exceeding SIGIRO_MAX_RESULT_ROWS\nreturns an error rather than a partial list.",
+        "required": [
+          "services"
+        ],
+        "properties": {
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceEntry"
+            }
+          }
+        }
+      },
+      "SpanDetail": {
+        "type": "object",
+        "description": "Individual span detail in trace detail response.",
+        "required": [
+          "trace_id",
+          "span_id",
+          "span_name",
+          "duration_us",
+          "status_code",
+          "service_name",
+          "start_ts",
+          "start_iso",
+          "end_ts",
+          "end_iso"
+        ],
+        "properties": {
+          "duration_us": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "end_iso": {
+            "type": "string",
+            "description": "`end_ts` in RFC 3339 (UTC)."
+          },
+          "end_ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Span end, microseconds since the Unix epoch."
+          },
+          "events_json": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            }
+          },
+          "links_json": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            }
+          },
+          "parent_span_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_attributes": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "scope_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "span_attributes": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The span's attributes as a JSON object, values of 1 KiB or more included."
+          },
+          "span_id": {
+            "type": "string"
+          },
+          "span_kind": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "span_name": {
+            "type": "string"
+          },
+          "start_iso": {
+            "type": "string",
+            "description": "`start_ts` in RFC 3339 (UTC)."
+          },
+          "start_ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Span start, microseconds since the Unix epoch."
+          },
+          "status_code": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "trace_state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TraceDetailResponse": {
+        "type": "object",
+        "description": "Complete trace detail response with critical path and service breakdown.",
+        "required": [
+          "trace_id",
+          "total_duration_us",
+          "root_span",
+          "span_count",
+          "error_count",
+          "services",
+          "spans",
+          "critical_path",
+          "service_breakdown"
+        ],
+        "properties": {
+          "critical_path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "error_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "root_span": {
+            "$ref": "#/components/schemas/SpanDetail"
+          },
+          "service_breakdown": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceBreakdownEntry"
+            }
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "span_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpanDetail"
+            }
+          },
+          "total_duration_us": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Elapsed wall-clock time from the earliest span start to the latest span end, in microseconds."
+          },
+          "trace_id": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "prefixed-api-key"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Authentication",
+      "description": "Discover the server's authentication mode."
+    },
+    {
+      "name": "Telemetry",
+      "description": "Read the telemetry of your workspace."
+    },
+    {
+      "name": "Ingest keys",
+      "description": "Fixed, revocable keys that let a long-running service send telemetry."
+    }
+  ]
+}

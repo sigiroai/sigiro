@@ -133,8 +133,9 @@ from `Cargo.toml`.
   `pnpm-project.nix` fetches the locked dependencies and installs them offline once
   per lockfile, and every build and check unpacks the result;
   there is no lockfile translation or second package manager.
-* The docs' API reference is rendered from `sigiro openapi`, the spec of the
-  binary being built, rather than from the live sigiro.com spec.
+* The docs' API reference is rendered from `www/openapi.json`, not from the
+  live sigiro.com spec. A test fails when an API change leaves that file out of
+  date, and prints the command that updates it.
 * `image.nix`: nix2container image metadata referencing just the static binary;
   no image archive is stored in the Nix store. `nix build .#image` builds this
   Linux system's metadata; `nix run .#image.copyToDockerDaemon` loads Docker.

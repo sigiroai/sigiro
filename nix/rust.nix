@@ -74,9 +74,10 @@ let
       ../.cargo
       ../src
       ../crates
-      # Integration tests and the fixtures unit tests embed.
+      # Integration tests and the files unit tests embed.
       (lib.fileset.fileFilter (f: f.hasExt "rs") ../tests)
       ../tests/fixtures
+      ../www/openapi.json
     ];
   };
 
@@ -209,9 +210,7 @@ let
         allowedReferences = [ ];
       };
 
-  # sigiro without the dashboard or docs. Used to print the OpenAPI spec the
-  # docs render, which breaks the cycle "binary embeds docs, docs describe the
-  # binary's API".
+  # sigiro without the dashboard or docs.
   unbundled = craneLib.buildPackage (
     binArgs
     // {
@@ -278,20 +277,6 @@ in
     target
     targetEnv
     ;
-
-  openapi = stdenv.mkDerivation {
-    pname = "sigiro-openapi";
-    inherit version;
-    dontUnpack = true;
-    # Any build prints the same API. The release build would be a second one, minutes before the first.
-    nativeBuildInputs = [ dev ];
-    buildPhase = ''
-      mkdir -p "$out"
-      sigiro openapi > "$out/openapi.json"
-      test -s "$out/openapi.json"
-    '';
-    dontInstall = true;
-  };
 
   # Fails unless `sigiro` links nothing but the operating system.
   portable =
