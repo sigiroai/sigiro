@@ -33,7 +33,7 @@ stdenvNoCC.mkDerivation {
   pname = "sigiro-dashboard";
   inherit version src;
 
-  inherit (project) pnpmDeps;
+  passthru.node = project;
   nativeBuildInputs = project.nativeBuildInputs;
 
   # No NODE_ENV=production here: it would make the install skip the
@@ -50,6 +50,7 @@ stdenvNoCC.mkDerivation {
 
   buildPhase = ''
     runHook preBuild
+    ${project.install "."}
     pnpm run build
     test -f dist/dashboard/index.html
     runHook postBuild

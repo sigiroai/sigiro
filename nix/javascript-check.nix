@@ -7,8 +7,9 @@
   stdenvNoCC,
   callPackage,
   version,
-  dashboardDeps,
-  wwwDeps,
+  # The pnpm-project.nix of each.
+  dashboardNode,
+  wwwNode,
 }:
 let
   repo = ../.;
@@ -69,18 +70,13 @@ stdenvNoCC.mkDerivation {
   inherit version src;
 
   nativeBuildInputs = rootProject.nativeBuildInputs;
-  # Installed by hand below: one store and node_modules per package.
-  dontPnpmConfigure = true;
-
   configurePhase = ''
     runHook preConfigure
-    install() {
-      pnpmDeps=$1 pnpmRoot=$2 pnpmConfigHook
-    }
-    install ${rootProject.pnpmDeps} .
-    install ${auth.pnpmDeps} auth
-    install ${dashboardDeps} dashboard
-    install ${wwwDeps} www
+    ${rootProject.install "."} &
+    ${auth.install "auth"} &
+    ${dashboardNode.install "dashboard"} &
+    ${wwwNode.install "www"} &
+    for _ in 1 2 3 4; do wait -n; done
     # The root `prepare` script, which the offline install skips: it patches
     # oxlint with Effect's language-service rules.
     pnpm run prepare

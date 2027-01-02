@@ -130,7 +130,8 @@ from `Cargo.toml`.
   build fails if any store path is left in it.
 * `dashboard.nix`, `docs.nix`: the two static exports the binary embeds.
   Their npm dependencies come directly from committed `pnpm-lock.yaml` files.
-  `pnpm-project.nix` fetches the locked dependencies for offline, frozen installs;
+  `pnpm-project.nix` fetches the locked dependencies and installs them offline once
+  per lockfile, and every build and check unpacks the result;
   there is no lockfile translation or second package manager.
 * The docs' API reference is rendered from `sigiro openapi`, the spec of the
   binary being built, rather than from the live sigiro.com spec.

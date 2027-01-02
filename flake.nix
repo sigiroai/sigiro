@@ -310,8 +310,8 @@
               ast-grep = pkgs.callPackage ./nix/ast-grep-check.nix { };
               javascript = pkgs.callPackage ./nix/javascript-check.nix {
                 inherit version;
-                dashboardDeps = dashboard.pnpmDeps;
-                wwwDeps = docs.pnpmDeps;
+                dashboardNode = dashboard.node;
+                wwwNode = docs.node;
               };
               nixos-module = pkgs.callPackage ./nix/nixos-test.nix {
                 module = self.nixosModules.default;

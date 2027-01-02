@@ -48,8 +48,7 @@ stdenvNoCC.mkDerivation {
     ];
   };
 
-  inherit (project) pnpmDeps;
-  pnpmRoot = "www";
+  passthru.node = project;
   nativeBuildInputs = project.nativeBuildInputs ++ [ gzip ];
 
   postPatch = ''
@@ -63,6 +62,7 @@ stdenvNoCC.mkDerivation {
 
   buildPhase = ''
     runHook preBuild
+    ${project.install "www"}
     scripts/build-docs-export.sh
     runHook postBuild
   '';
