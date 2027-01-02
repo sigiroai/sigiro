@@ -151,14 +151,25 @@ from `Cargo.toml`.
   publishes that commit's image as `sha-<12-character commit>`; releases also
   publish the version and `latest` tags.
 
-All CI is the one `build` job in `.github/workflows/ci.yml`, run once per
-native system because a job runs on one machine: x86_64-linux runs everything
-(secret scan, changeset warning, `nix flake check`, smoke tests, linkers,
-image health); aarch64-linux and aarch64-darwin build, check and smoke-test
-their own binary. `nix flake check` includes the `javascript` check
-(`nix/javascript-check.nix`): oxfmt, oxlint and the dashboard typecheck, run
-offline from the pnpm lockfiles. On main and `v*` tags the
-`release` job then publishes the image and, for a new version, the release.
+CI (`.github/workflows/ci.yml`) looks for results before it builds. A check's
+output exists only if the check passed, and its path is a hash of all its
+inputs, so `verify` evaluates each system's checks and asks the Cachix cache for
+them (`scripts/ci-missing.sh`). When every result is there, the run is over in
+about 30 seconds. A system with a missing result, or any system when a version is
+released, runs `.github/workflows/build.yml` on its own kind of runner: build,
+`nix flake check`, smoke tests, linkers, image health and the release archive.
+`repository` always runs the secret scan and the changeset warning.
+
+The maintainer's pre-push hook (`.githooks/pre-push`) builds missing results on
+his own machines with `sigiro-ci` and uploads them, so CI normally finds
+everything. Without that command the hook does nothing, and CI builds what a
+pull request needs.
+
+Nothing that CI checks contains the commit. `packages.<system>.sigiro` is
+`sigiro-unstamped` with the commit written over a placeholder (`stamp` in
+`nix/rust.nix`), so a commit that changes no input rebuilds nothing. On main and
+`v*` tags the `release` job then publishes the image and, for a new version, the
+release.
 
 After changing a `pnpm-lock.yaml`, update the matching `hash`: dashboard in
 `nix/dashboard.nix`, www in `nix/docs.nix`, the root and auth in

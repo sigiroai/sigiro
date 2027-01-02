@@ -1,0 +1,9 @@
+#!/bin/sh
+# Build what CI would have to, on the maintainer's machines, before CI looks for it.
+# `sigiro-ci` is theirs (akshatagarwl/nix, home/mac/sigiro-ci.nix); without it CI builds
+# what is missing. `git push --no-verify` skips it.
+command -v sigiro-ci > /dev/null || exit 0
+zero=0000000000000000000000000000000000000000
+while read -r _ commit _ _; do
+  [ "$commit" = "$zero" ] || sigiro-ci "$commit" < /dev/null || exit 1
+done

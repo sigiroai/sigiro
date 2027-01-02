@@ -5,7 +5,7 @@
 # everything that went into it. So a commit whose outputs are all cached has passed, and finding
 # that out takes an evaluation and one small request per check: nothing is downloaded or built.
 #
-# Usage: ci-missing.sh [SYSTEM...]
+# Usage: [FLAKE=REF] ci-missing.sh [SYSTEM...]
 set -euo pipefail
 cache=https://akshat-sigiro-builds.cachix.org
 [ $# -gt 0 ] || set -- x86_64-linux aarch64-linux aarch64-darwin
@@ -14,10 +14,12 @@ trap 'rm -rf "$dir"' EXIT
 
 # These two evaluate a nixpkgs or a NixOS of their own, so they get a process of their own.
 slow='[ "kani" "nixos-module" ]'
+# Everything is locked, so do not ask GitHub again whether it changed.
+export NIX_CONFIG="tarball-ttl = 31536000"
 pids=()
 for system in "$@"; do
   for part in "removeAttrs checks $slow" "builtins.intersectAttrs (builtins.listToAttrs (map (name: { inherit name; value = null; }) $slow)) checks"; do
-    nix eval --json --no-eval-cache ".#checks.$system" \
+    nix eval --json --no-eval-cache "${FLAKE:-.}#checks.$system" \
       --apply "checks: builtins.mapAttrs (_: check: check.outPath) ($part)" \
       > "$dir/$system.${#pids[@]}.json" &
     pids+=($!)
