@@ -1,3 +1,8 @@
 # sigiro-core runs in Workers; getrandom must use the JS backend there.
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+
+# Dependencies are compiled once and then run by every test: optimized, the
+# tests take half as long, and compiling them after an edit is no slower.
+[profile.dev.package."*"]
+opt-level = 1
