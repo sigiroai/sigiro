@@ -60,13 +60,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/fetch-duckdb.sh
 
-      # `sigiro --version` names the commit (flake.nix passes it in).
-      - name: build
-        run: nix build .#sigiro -L
-      # Includes the JavaScript/TypeScript formatting, lint and typecheck
+      # All at once: the optimized build is mostly one thread, and the tests use the
+      # other cores. Includes the JavaScript/TypeScript formatting, lint and typecheck
       # (nix/javascript-check.nix), offline from the pnpm lockfiles.
       - name: tests, lint, formatting and portability
         run: nix flake check --keep-going -L
+      # Cached by now; this adds the commit, which `sigiro --version` names.
+      - name: build
+        run: nix build .#sigiro -L
 
       - name: smoke test
         run: |
