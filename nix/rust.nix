@@ -140,6 +140,8 @@ let
   # The whole workspace, all targets: what clippy and the tests need. Except
   # crates/segments-wasm, a WebAssembly-only cdylib (`wasmArgs`).
   workspaceArgs = commonArgs // {
+    # Not what ships, so without release's LTO: compiling the tests with it took longer than running them.
+    CARGO_PROFILE = "dev";
     cargoExtraArgs = "--locked --workspace --exclude sigiro-segments-wasm";
   };
   workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
@@ -281,7 +283,8 @@ in
     pname = "sigiro-openapi";
     inherit version;
     dontUnpack = true;
-    nativeBuildInputs = [ unbundled ];
+    # Any build prints the same API. The release build would be a second one, minutes before the first.
+    nativeBuildInputs = [ dev ];
     buildPhase = ''
       mkdir -p "$out"
       sigiro openapi > "$out/openapi.json"
